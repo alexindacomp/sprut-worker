@@ -1,0 +1,64 @@
+# sprut-worker: the worker image of Sprut (Python node agent/supervisor and
+# adapters, run in a container by the Sprut clients).
+#
+# The project is not installed as a distribution: the image copies src/ next to
+# the locked runtime dependencies, and the dev container runs the tools on the
+# bind-mounted tree (pytest pythonpath, mypy mypy_path). The dependency lists
+# below are the input of scripts/lock.sh, which writes the hashed locks
+# requirements/runtime.txt and requirements/dev.txt; nothing is installed from
+# this file directly.
+
+[project]
+name = "sprut-worker"
+version = "0.0.0"
+description = "Sprut worker image: node agent/supervisor and adapters"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "grpcio>=1.86.0",
+    "protobuf>=7.37.0",
+]
+
+[dependency-groups]
+dev = [
+    # grpcio-tools generates code for grpcio >= its own version; the dev lock
+    # is resolved with requirements/runtime.txt as constraints, so the tools
+    # never run ahead of the runtime grpcio.
+    "grpcio-tools>=1.86.0",
+    "mypy>=2.4.1",
+    "mypy-protobuf>=5.1.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+    "types-grpcio>=1.85.0",
+    "types-protobuf>=7.35.1",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "."]
+# src/sprut is generated from contracts/proto by scripts/gen-proto.sh.
+extend-exclude = ["src/sprut", "contracts"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "S", "PT", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+mypy_path = "src"
+files = ["src/sprut_worker", "tests"]
+# The generated package src/sprut is not in files: mypy reads its .pyi stubs
+# (mypy-protobuf) whenever checked code imports it.
+
+[tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = ["-q", "--strict-markers", "--strict-config", "--import-mode=importlib", "-p", "no:cacheprovider"]
+xfail_strict = true
+filterwarnings = ["error"]

@@ -1,0 +1,10 @@
+# Allowlist: the image build reads only the locks and the sources. Everything
+# else (contracts/, tests/, graphify-out/, any model files) stays out of the
+# build context.
+*
+!requirements/runtime.txt
+!requirements/dev.txt
+!src/sprut/
+!src/sprut_worker/
+**/__pycache__
+**/*.py[cod]

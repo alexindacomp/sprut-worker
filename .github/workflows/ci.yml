@@ -1,0 +1,70 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # Lint, type check, unit/conformance tests and the codegen drift check, with
+  # the same commands as locally (scripts/check.sh). Every tool runs in the dev
+  # container (Dockerfile target dev: the digest-pinned Python base image and
+  # requirements/dev.txt installed with pip --require-hashes).
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: dev container (hashed dev lock)
+        run: docker build --quiet --target dev -t sprut-worker-dev:local .
+
+      - name: lint (ruff check, ruff format --check)
+        run: scripts/check.sh lint
+
+      - name: type check (mypy --strict)
+        run: scripts/check.sh typecheck
+
+      - name: tests (pytest)
+        run: scripts/check.sh test
+
+      - name: generated code is up to date
+        run: scripts/check.sh codegen
+
+  # Worker image (Dockerfile): built and checked, never pushed.
+  image:
+    needs: checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: docker build
+        run: docker build --build-arg VERSION=0.0.0-ci -t sprut-worker:ci .
+
+      - name: image runs as non-root and reports its versions offline
+        run: |
+          user="$(docker image inspect --format '{{.Config.User}}' sprut-worker:ci)"
+          echo "user: $user"
+          test "$user" = "65532:65532"
+          docker run --rm --network none sprut-worker:ci version | tee version.txt
+          grep -qx "sprut-worker 0.0.0-ci" version.txt
+          grep -qx "sprut-contracts $(cat contracts/VERSION)" version.txt
+          test "$(wc -l < version.txt)" -eq 2
+
+      # No model weights in the image (invariant: no model in the installer).
+      - name: image holds no model weight files
+        run: |
+          found="$(docker run --rm --network none --user 0:0 --entrypoint find sprut-worker:ci / -xdev \
+            -type f \( -name '*.safetensors' -o -name '*.gguf' -o -name '*.ggml' \
+            -o -name '*.pt' -o -name '*.pth' -o -name '*.ckpt' -o -name '*.onnx' \) -print)"
+          if [ -n "$found" ]; then
+            echo "model weight files in the image:"; echo "$found"; exit 1
+          fi
