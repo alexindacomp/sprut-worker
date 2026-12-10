@@ -10,6 +10,13 @@ memory is reported as such (exit 3); any other failure is a FAILED result
 RLIMIT_AS is not applied to CUDA work: the CUDA runtime reserves far more
 address space than it uses, so the limit would break it; the container's
 memory limit applies instead.
+
+RLIMIT_AS stays on CPU work although torch is in the image: the CPU workload
+is the pure-Python backend, and a CPU ``run`` never imports torch (only
+``probe`` and the CUDA backend do), so no torch address-space reservation
+meets the limit. Should torch code run under it, its allocator failure is a
+RuntimeError ("can't allocate memory"), not MemoryError; it is reported as
+out of memory as well (sprut_worker.memory).
 """
 
 from __future__ import annotations
@@ -39,6 +46,7 @@ from sprut_worker.benchmark.protocol import (
     ProtocolError,
 )
 from sprut_worker.benchmark.workloads import WORKLOADS
+from sprut_worker.memory import is_out_of_memory
 
 
 def apply_limits(spec: BenchmarkSpec) -> None:
@@ -93,15 +101,15 @@ def run(stdin: BinaryIO, stdout: BinaryIO, stderr: BinaryIO) -> int:
             peak_vram_bytes=backend.peak_vram_bytes(),
         )
         code = EXIT_OK
-    except MemoryError:
-        result, code = (
-            BenchmarkResult(Outcome.OUT_OF_MEMORY, detail="out of memory"),
-            (EXIT_OUT_OF_MEMORY),
-        )
     except BackendUnavailable as exc:
         result, code = BenchmarkResult(Outcome.FAILED, detail=str(exc)), EXIT_FAILED
     except Exception as exc:
-        result, code = BenchmarkResult(Outcome.FAILED, detail=type(exc).__name__), EXIT_FAILED
+        if is_out_of_memory(exc):
+            result = BenchmarkResult(Outcome.OUT_OF_MEMORY, detail="out of memory")
+            code = EXIT_OUT_OF_MEMORY
+        else:
+            result = BenchmarkResult(Outcome.FAILED, detail=type(exc).__name__)
+            code = EXIT_FAILED
     stdout.write(result.to_bytes())
     stdout.flush()
     return code

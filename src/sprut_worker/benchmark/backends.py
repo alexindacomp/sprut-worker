@@ -8,9 +8,9 @@ only enqueues work (CUDA) is timed to completion, not to the enqueue.
 - PurePythonMlp: the S1 CPU backend (standard library only). It trains the
   MLP fixture for real (forward, backward, SGD step), slowly; it is the
   workload the CPU profile of the fixture measures.
-- TorchCudaMlp: the same MLP on a CUDA device with torch. torch is not in the
-  image yet, so it raises BackendUnavailable here; the real CUDA run is a
-  hardware check for later (T15, 08-STAGE-1-DISCOVERY).
+- TorchCudaMlp: the same MLP on a CUDA device with torch. The image carries the
+  CPU-only torch, so it raises BackendUnavailable here (no CUDA device); the
+  real CUDA run is a hardware check for later (T15, 08-STAGE-1-DISCOVERY).
 """
 
 from __future__ import annotations
@@ -136,7 +136,7 @@ class PurePythonMlp:
 
 
 class TorchCudaMlp:
-    """The MLP fixture on one CUDA device with torch (not exercised in S1: no torch yet)."""
+    """The MLP fixture on one CUDA device with torch (not exercised: CPU-only torch)."""
 
     def __init__(self, workload: MlpWorkload, device_id: str) -> None:
         try:

@@ -20,7 +20,26 @@ dependencies = [
     # X.509 parsing of the mounted node certificate (node_id from its URI SAN,
     # docs/node-registry.md 2); also builds the test PKI.
     "cryptography>=51.0.1",
+    # CPU-only PyTorch (CPU Gloo for the collective-smoke trainer and the
+    # cpu_gloo preflight; versions reported in accepted_workers). A matched
+    # torch/torchvision release pair, pinned exactly with the +cpu local
+    # version: both come only from the PyTorch CPU index (tool.uv.sources
+    # below), every other package only from PyPI (scripts/lock.sh). No CUDA
+    # build and no nvidia-* packages in this image (GPU image: sprut-contracts#16).
+    "torch==2.14.1+cpu",
+    "torchvision==0.29.1+cpu",
 ]
+
+# The PyTorch CPU index is explicit: uv uses it only for the packages that name
+# it here, never as a fallback for other packages (no dependency confusion).
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [dependency-groups]
 dev = [

@@ -179,7 +179,7 @@ RETRY_ON_GRPC_CODES: Final = frozenset(
 )
 
 
-def rejection_reason(rpc: RpcName, code: grpc.StatusCode) -> str:
+def rejection_reason(rpc: str, code: grpc.StatusCode) -> str:
     """The reason code ``rpc_errors`` gives a rejection of ``rpc`` with ``code``; "" if none.
 
     Used only when a rejection arrives without its RpcErrorDetail.

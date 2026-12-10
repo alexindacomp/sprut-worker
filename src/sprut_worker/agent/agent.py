@@ -8,6 +8,12 @@ REJECTED registration or preflight stops the agent with its reason code (no
 register loop); a stop request ends polling and any running command, then
 DrainNode and LeaveNode. Everything blocking is injected (registry, clock,
 sleep, jitter, preflight, command handler) so tests run on fakes.
+
+With collectives (S2, docs/collectives.md 9) a third loop reports the
+NetworkPlan after every registration and whenever it changes, the S2
+commands go to the CollectiveHandler (an attempt runs while polling goes on),
+heartbeats carry the current attempt_id, and a stop or a lost registration
+kills the trainer and closes the probe responders first.
 """
 
 from __future__ import annotations
@@ -23,9 +29,11 @@ from google.protobuf.timestamp_pb2 import Timestamp
 
 from sprut.v1 import registry_pb2
 from sprut_worker.agent.commands import (
+    COLLECTIVE_KINDS,
     CommandAction,
     CommandGate,
     CommandLedger,
+    Decision,
     LedgerError,
     VerifiedProfileTask,
     profile_for,
@@ -43,6 +51,8 @@ from sprut_worker.agent.contract import (
 from sprut_worker.agent.rpc import CoordinatorUnreachable, Jitter, RpcError, Sleep, full_jitter
 
 _LOG = logging.getLogger("sprut_worker.agent")
+# How often the NetworkPlan is detected again (reported only when it changed).
+NETWORK_PLAN_CHECK_S = 10.0
 
 
 # --- Ports ------------------------------------------------------------------------
@@ -110,6 +120,24 @@ class ProfileTaskHandler(Protocol):
     """
 
     async def run(self, command: VerifiedProfileTask) -> registry_pb2.TaskProfile: ...
+
+
+class CollectiveCommands(Protocol):
+    """The S2 side of the agent (sprut_worker.agent.collectives.CollectiveHandler)."""
+
+    @property
+    def attempt_id(self) -> str: ...
+
+    async def report_plan(self, force: bool = False) -> None:
+        """Reports the NetworkPlan when it changed; RpcError for a rejected call."""
+
+    def registration_ended(self) -> None: ...
+
+    async def handle(self, decision: Decision) -> bool:
+        """One S2 command; True when it ran, was refused or a report was sent again."""
+
+    async def release(self) -> None:
+        """Kills the trainer and closes the responders."""
 
 
 def _wall_time() -> Timestamp:
@@ -208,6 +236,7 @@ class Agent:
         owner_label: str = "",
         clock: AgentClock | None = None,
         log: logging.Logger = _LOG,
+        collectives: CollectiveCommands | None = None,
     ) -> None:
         self._registry = registry
         self._capabilities = capabilities
@@ -219,6 +248,7 @@ class Agent:
         )
         self._preflight = preflight
         self._handler = handler
+        self._collectives = collectives
         self._owner_label = owner_label
         self._clock = clock or AgentClock()
         self._log = log
@@ -257,6 +287,8 @@ class Agent:
                 )
         else:
             outcome = AgentOutcome(state=self._state)  # stop requested
+        if self._collectives is not None:
+            await self._collectives.release()
         if self._should_release(outcome):
             outcome = await self._release(outcome)
         return self._finished(outcome)
@@ -297,6 +329,10 @@ class Agent:
                 self._event(
                     logging.WARNING, "registration lost", reason_code=ReasonCode.LEASE_EXPIRED
                 )
+                if self._collectives is not None:
+                    # The coordinator aborts the attempt (LEASE_EXPIRED); nothing of it lives on.
+                    await self._collectives.release()
+                    self._collectives.registration_ended()
                 await self._clock.sleep(self._clock.jitter(self._rejoin.take()))
 
     async def _join(self) -> None:
@@ -349,18 +385,25 @@ class Agent:
     async def _serve(self) -> None:
         heartbeats = asyncio.create_task(self._heartbeat_loop(), name="sprut-agent-heartbeat")
         polls = asyncio.create_task(self._poll_loop(), name="sprut-agent-poll")
+        loops = [heartbeats, polls]
+        if self._collectives is not None:
+            loops.append(
+                asyncio.create_task(
+                    self._network_plan_loop(self._collectives), name="sprut-agent-network-plan"
+                )
+            )
         try:
-            await asyncio.wait({heartbeats, polls}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(loops, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            await _cancel(heartbeats, polls)
-        errors = [t.exception() for t in (heartbeats, polls) if t.done() and not t.cancelled()]
+            await _cancel(*loops)
+        errors = [t.exception() for t in loops if t.done() and not t.cancelled()]
         for error in errors:
             if isinstance(error, _Stopped):
                 raise error
         for error in errors:
             if error is not None:
                 raise error
-        raise AssertionError("the heartbeat and poll loops never end on their own")
+        raise AssertionError("the agent's loops never end on their own")
 
     async def _release(self, outcome: AgentOutcome) -> AgentOutcome:
         """DrainNode and LeaveNode of this boot; ``outcome`` unless they fail."""
@@ -412,7 +455,10 @@ class Agent:
         next_at = self._clock.monotonic()
         while True:
             request = registry_pb2.HeartbeatRequest(
-                node_id=self._node_id, boot_id=self._boot_id, sequence=self._sequence.next()
+                node_id=self._node_id,
+                boot_id=self._boot_id,
+                sequence=self._sequence.next(),
+                attempt_id="" if self._collectives is None else self._collectives.attempt_id,
             )
             try:
                 beat = await self._registry.heartbeat(request)
@@ -439,6 +485,29 @@ class Agent:
             now = self._clock.monotonic()
             next_at = max(next_at + self._heartbeat_s, now)
             await self._clock.sleep(next_at - now)
+
+    # NetworkPlan --------------------------------------------------------------
+
+    async def _network_plan_loop(self, collectives: CollectiveCommands) -> None:
+        """Reports the plan of this registration, then again whenever it changes."""
+        force = True
+        while True:
+            try:
+                await collectives.report_plan(force=force)
+                force = False
+            except RpcError as exc:
+                if exc.auth_rejected:
+                    raise self._stopped_by(exc) from None
+                if exc.registration_lost:
+                    raise _RegistrationLost from None
+                # Answered but not taken (e.g. INVALID_ARGUMENT): logged, checked again later.
+                self._event(
+                    logging.WARNING,
+                    "network plan rejected",
+                    code=exc.code.name,
+                    reason_code=exc.reason_code,
+                )
+            await self._clock.sleep(NETWORK_PLAN_CHECK_S)
 
     # Commands -----------------------------------------------------------------
 
@@ -489,6 +558,8 @@ class Agent:
             action=decision.action,
             detail=decision.detail,
         )
+        if decision.payload in COLLECTIVE_KINDS:
+            return await self._handle_collective(decision)
         task = decision.task
         if decision.action == CommandAction.START and task is not None:
             await self._report(await self._execute(task))
@@ -511,6 +582,25 @@ class Agent:
             await self._report(self._pending)
             return True
         return False
+
+    async def _handle_collective(self, decision: Decision) -> bool:
+        if self._collectives is None:
+            # This node reports no NetworkPlan, so it takes part in no round or attempt.
+            return False
+        try:
+            return await self._collectives.handle(decision)
+        except RpcError as exc:
+            if exc.auth_rejected:
+                raise self._stopped_by(exc) from None
+            if exc.registration_lost:
+                raise _RegistrationLost from None
+            raise
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # A fault of one command never ends the agent; the coordinator's deadline ends it.
+            self._log.exception("collective command failed")
+            return False
 
     async def _execute(self, task: VerifiedProfileTask) -> registry_pb2.TaskProfile:
         try:

@@ -22,10 +22,12 @@ from pathlib import Path
 from typing import Final
 
 from google.protobuf.descriptor import FieldDescriptor
+from google.protobuf.message import Message
 from google.protobuf.timestamp_pb2 import Timestamp
 
 from sprut.v1 import registry_pb2
 from sprut_worker.agent.canonical_json import CanonicalJsonError, JsonValue, object_hash
+from sprut_worker.agent.collective_contract import message_violation
 from sprut_worker.agent.contract import (
     BOOT_ID_PATTERN,
     DIGEST_PATTERN,
@@ -47,8 +49,16 @@ from sprut_worker.agent.contract import (
     TEXT_PATTERN,
     WARMUP_ITERATIONS,
 )
+from sprut_worker.agent.json_form import message_document
 
 PROFILE_TASK_KIND: Final = "profile_task"
+# S2 payloads (docs/collectives.md 2): Command oneof member -> kind of its JSON form.
+COLLECTIVE_KINDS: Final = {
+    "network_probe": "network_probe",
+    "prepare_attempt": "attempt_plan",
+    "start_attempt": "start_attempt",
+    "abort_attempt": "abort_attempt",
+}
 
 
 class CommandAction(StrEnum):
@@ -338,6 +348,21 @@ class VerifiedProfileTask:
 
 
 @dataclass(frozen=True)
+class CollectiveCommand:
+    """An S2 payload within its bounds with its JSON form and the digest delivered with it.
+
+    ``payload`` is the Command oneof member (COLLECTIVE_KINDS); ``document``
+    the JSON form whose object_hash was compared with ``digest``.
+    """
+
+    payload: str
+    request_id: str
+    digest: str
+    message: Message
+    document: dict[str, JsonValue]
+
+
+@dataclass(frozen=True)
 class Decision:
     action: CommandAction
     request_id: str
@@ -345,6 +370,10 @@ class Decision:
     task: VerifiedProfileTask | None = None
     # REFUSE/drop: why the command could not be verified (for the log only).
     detail: str = ""
+    # The Command oneof member ("" without a payload).
+    payload: str = ""
+    # S2 payloads within their bounds (any action but REFUSE).
+    collective: CollectiveCommand | None = None
 
 
 class CommandGate:
@@ -364,10 +393,13 @@ class CommandGate:
             # Without a well-formed request_id and digest the command cannot even be
             # remembered: it is dropped, never run.
             return Decision(CommandAction.REFUSE, command.request_id, detail="request_id or digest")
+        payload = command.WhichOneof("payload") or ""
+        if payload in COLLECTIVE_KINDS:
+            return self._accept_collective(command, payload)
         payload_digest: str | None = None
         detail = ""
         task: VerifiedProfileTask | None = None
-        if command.WhichOneof("payload") != "profile_task":
+        if payload != "profile_task":
             detail = "unknown payload"
         else:
             violation = profile_task_violation(command.profile_task, self._max_microbatch)
@@ -390,6 +422,31 @@ class CommandGate:
         if action in (CommandAction.START, CommandAction.REJECT):
             return Decision(action, command.request_id, task)
         return Decision(action, command.request_id, detail=detail)
+
+    def _accept_collective(self, command: registry_pb2.Command, payload: str) -> Decision:
+        """Bounds, then the JSON form and its digest; out of bounds: never hashed or run."""
+        message: Message = getattr(command, payload)
+        kind = COLLECTIVE_KINDS[payload]
+        collective: CollectiveCommand | None = None
+        payload_digest: str | None = None
+        detail = ""
+        violation = message_violation(message)
+        if violation is not None:
+            detail = f"{violation} outside its bounds"
+        else:
+            try:
+                document = message_document(message, kind)
+                payload_digest = object_hash(document, expected_kind=kind)
+            except CanonicalJsonError as exc:
+                detail = f"{payload} has no canonical form ({exc.category})"
+            else:
+                collective = CollectiveCommand(
+                    payload, command.request_id, command.digest, message, document
+                )
+        action = self._ledger.decide(command.request_id, command.digest, payload_digest)
+        return Decision(
+            action, command.request_id, detail=detail, payload=payload, collective=collective
+        )
 
 
 def profile_for(

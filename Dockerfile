@@ -5,17 +5,21 @@
 #   docker run --rm --network none sprut-worker version
 #
 # Stages:
-#   deps     installs the hashed runtime lock (requirements/runtime.txt) and the
-#            sources into /opt/sprut-worker/lib
+#   deps     installs the hashed runtime locks (requirements/runtime.txt from
+#            PyPI, requirements/pytorch-cpu.txt from the PyTorch CPU index) and
+#            the sources into /opt/sprut-worker/lib
 #   dev      the dev/CI toolchain (requirements/dev.txt) used by scripts/dev.sh;
 #            never shipped
 #   runtime  the image (default target): the base image + /opt/sprut-worker/lib,
 #            run as the unprivileged numeric user 65532
 #
 # Every install is pip --require-hashes --no-deps --only-binary :all: from a
-# lock written by scripts/lock.sh: no sdist builds, no compiler, no network
-# access other than PyPI at build time, no credentials. The image holds no
-# model weights (.dockerignore admits only the sources and the locks).
+# lock written by scripts/lock.sh: no sdist builds, no compiler, no credentials.
+# Each lock is installed from its own single index (--index-url, never an extra
+# index): pytorch-cpu.txt (torch and torchvision CPU builds only) from
+# https://download.pytorch.org/whl/cpu, every other lock from PyPI; no other
+# network access at build time. The image holds no model weights (.dockerignore
+# admits only the sources and the locks).
 
 # Base pinned by digest (python:3.12.16-slim-trixie, image index); the same
 # Python minor as pyproject.toml requires-python and the locks.
@@ -23,9 +27,22 @@ ARG PYTHON_IMAGE=python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab265
 
 FROM ${PYTHON_IMAGE} AS deps
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1
-COPY requirements/runtime.txt /tmp/runtime.txt
+COPY requirements/runtime.txt requirements/pytorch-cpu.txt /tmp/
 RUN python -m pip install --quiet --require-hashes --no-deps --only-binary :all: \
-      --target /opt/sprut-worker/lib -r /tmp/runtime.txt
+      --index-url https://pypi.org/simple --target /opt/sprut-worker/lib \
+      -r /tmp/runtime.txt \
+ && python -m pip install --quiet --require-hashes --no-deps --only-binary :all: \
+      --index-url https://download.pytorch.org/whl/cpu --target /opt/sprut-worker/lib \
+      -r /tmp/pytorch-cpu.txt \
+ && find /opt/sprut-worker/lib/torch/bin -mindepth 1 -maxdepth 1 \
+      ! -name torch_shm_manager -exec rm -rf {} + \
+ && rm /opt/sprut-worker/lib/distutils-precedence.pth
+# Removed after the hash-checked install, nothing added: torch/bin holds
+# torch's C++ test programs, a protoc and their TorchScript test fixtures
+# (*.pt, *.ptl, upgrader_models), none used at runtime (torch_shm_manager is,
+# by torch.multiprocessing), and the fixtures would pass for model files in the
+# no-weights check. setuptools' distutils-precedence.pth is inert here (no .pth
+# file of a PYTHONPATH directory is processed).
 COPY src/sprut /opt/sprut-worker/lib/sprut
 COPY src/sprut_worker /opt/sprut-worker/lib/sprut_worker
 # VERSION is written into the package; only [0-9A-Za-z.+-] is accepted, so the
@@ -41,10 +58,13 @@ RUN case "$VERSION" in \
 
 FROM ${PYTHON_IMAGE} AS dev
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1
-COPY requirements/dev.txt /tmp/dev.txt
+COPY requirements/dev.txt requirements/pytorch-cpu.txt /tmp/
 RUN python -m venv /opt/dev \
  && /opt/dev/bin/python -m pip install --quiet --require-hashes --no-deps \
-      --only-binary :all: -r /tmp/dev.txt
+      --only-binary :all: --index-url https://pypi.org/simple -r /tmp/dev.txt \
+ && /opt/dev/bin/python -m pip install --quiet --require-hashes --no-deps \
+      --only-binary :all: --index-url https://download.pytorch.org/whl/cpu \
+      -r /tmp/pytorch-cpu.txt
 ENV PATH=/opt/dev/bin:$PATH PYTHONDONTWRITEBYTECODE=1 SPRUT_DEV_CONTAINER=1
 WORKDIR /src
 

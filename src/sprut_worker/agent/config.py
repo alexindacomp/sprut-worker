@@ -7,6 +7,7 @@
       "state_dir": "/var/lib/sprut-agent",
       "owner_label": "",
       "peer_network": "10.0.0.0/24",
+      "collectives": {"gloo_probe_port": 40000, "tcpstore_port": 29500},
       "capabilities": {"host": {...}, "engine": {...},
                        "worker": {"image_digest": "sha256:...", "image_index_digest": ""},
                        "budget": {...}, "device_policy": "DEVICE_POLICY_AUTO",
@@ -20,7 +21,13 @@
 probes ``devices`` and the worker's os, arch and Python/torch versions; the
 configuration may not set them. ``peer_network`` (optional) is the private
 network of the peers, an IP network in CIDR form; without it the preflight
-check ``peer_route`` fails. ``test_mode`` (optional, tests only) replaces the
+check ``peer_route`` fails. ``collectives`` (optional, S2) makes the node take
+part in collectives: ``peer_network`` is then required and is the one allowed
+prefix of its NetworkPlan, ``gloo_probe_port`` (required) is the fixed probe
+port inside the OS ephemeral range and ``tcpstore_port`` (default
+``limits.default_tcpstore_port``) the rank 0 TCPStore port (docs/collectives.md
+3); without it the agent reports no NetworkPlan, as in S1. ``test_mode``
+(optional, tests only) replaces the
 benchmark by the fake benchmark (sprut_worker.benchmark.fake); the agent logs
 a warning when it is set, and no coordinator command can select it. The TLS
 files are read only; their mode and owner are never changed. The file format
@@ -39,6 +46,7 @@ from typing import Any, Final
 from google.protobuf import json_format
 
 from sprut.v1 import registry_pb2
+from sprut_worker.agent.collective_contract import DEFAULT_TCPSTORE_PORT, MIN_PORT, canonical_prefix
 from sprut_worker.benchmark.protocol import FakeSpec, ProtocolError
 
 _MAX_CONFIG_BYTES: Final = 1024 * 1024
@@ -48,10 +56,12 @@ _TOP_LEVEL: Final = {
     "state_dir",
     "owner_label",
     "peer_network",
+    "collectives",
     "capabilities",
     "test_mode",
 }
-_OPTIONAL: Final = {"owner_label", "peer_network", "test_mode"}
+_OPTIONAL: Final = {"owner_label", "peer_network", "collectives", "test_mode"}
+_COLLECTIVES: Final = {"gloo_probe_port", "tcpstore_port"}
 _COORDINATOR: Final = {"address", "server_name"}
 _TLS: Final = {"ca_bundle", "certificate", "private_key"}
 _SET_BY_AGENT: Final = ("schema_version", "node_id", "boot_id", "devices")
@@ -70,6 +80,14 @@ class TlsFiles:
 
 
 @dataclass(frozen=True)
+class CollectiveConfig:
+    """The ``collectives`` section: the node's ports of its NetworkPlan."""
+
+    gloo_probe_port: int
+    tcpstore_port: int = DEFAULT_TCPSTORE_PORT
+
+
+@dataclass(frozen=True)
 class AgentConfig:
     coordinator_address: str
     coordinator_server_name: str | None
@@ -80,6 +98,7 @@ class AgentConfig:
     peer_network: ipaddress.IPv4Network | ipaddress.IPv6Network | None = None
     # test_mode.fake_benchmark: tests only, never from a command.
     fake_benchmark: FakeSpec | None = None
+    collectives: CollectiveConfig | None = None
 
 
 def _object(value: Any, where: str, allowed: set[str], required: set[str]) -> dict[str, Any]:
@@ -108,6 +127,12 @@ def parse_config(document: Any) -> AgentConfig:
     if not isinstance(owner_label, str):
         raise ConfigError("owner_label is not a string")
     server_name = coordinator.get("server_name")
+    peer_network = _network(top.get("peer_network"))
+    collectives = _collectives(top.get("collectives"))
+    if collectives is not None and (
+        peer_network is None or canonical_prefix(str(peer_network)) is None
+    ):
+        raise ConfigError("collectives needs peer_network as a canonical CIDR prefix")
     capabilities = registry_pb2.NodeCapabilities()
     try:
         json_format.ParseDict(top["capabilities"], capabilities)
@@ -132,8 +157,9 @@ def parse_config(document: Any) -> AgentConfig:
         state_dir=Path(_text(top["state_dir"], "state_dir")),
         owner_label=owner_label,
         capabilities=capabilities,
-        peer_network=_network(top.get("peer_network")),
+        peer_network=peer_network,
         fake_benchmark=_test_mode(top.get("test_mode")),
+        collectives=collectives,
     )
 
 
@@ -144,6 +170,24 @@ def _network(value: Any) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None
         return ipaddress.ip_network(_text(value, "peer_network"))
     except ValueError:
         raise ConfigError("peer_network is not an IP network in CIDR form") from None
+
+
+def _port(value: Any, where: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not MIN_PORT <= value <= 65535:
+        raise ConfigError(f"{where} is not a port in {MIN_PORT}..65535")
+    return value
+
+
+def _collectives(value: Any) -> CollectiveConfig | None:
+    if value is None:
+        return None
+    section = _object(value, "collectives", _COLLECTIVES, {"gloo_probe_port"})
+    return CollectiveConfig(
+        gloo_probe_port=_port(section["gloo_probe_port"], "collectives.gloo_probe_port"),
+        tcpstore_port=_port(
+            section.get("tcpstore_port", DEFAULT_TCPSTORE_PORT), "collectives.tcpstore_port"
+        ),
+    )
 
 
 def _test_mode(value: Any) -> FakeSpec | None:

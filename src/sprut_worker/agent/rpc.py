@@ -1,4 +1,4 @@
-"""mTLS channel and the node-scoped RPCs of NodeRegistryService with deadlines and retries.
+"""mTLS channel and the node RPCs (registry and collectives) with deadlines and retries.
 
 docs/node-registry.md 3: unary RPCs have ``rpc_deadline_ms``, PollCommands
 ``command_poll_deadline_ms``; only UNAVAILABLE and DEADLINE_EXCEEDED are
@@ -21,7 +21,14 @@ import grpc
 from google.protobuf import any_pb2, descriptor_pb2, descriptor_pool, message_factory
 from google.protobuf.message import DecodeError, Message
 
-from sprut.v1 import common_pb2, registry_pb2, registry_pb2_grpc
+from sprut.v1 import (
+    collective_pb2,
+    collective_pb2_grpc,
+    common_pb2,
+    registry_pb2,
+    registry_pb2_grpc,
+)
+from sprut_worker.agent.collective_contract import COLLECTIVE_RPC_POLICIES, CollectiveRpc
 from sprut_worker.agent.contract import (
     MAX_MESSAGE_BYTES,
     MAX_RETRIES,
@@ -33,11 +40,15 @@ from sprut_worker.agent.contract import (
     ReasonCode,
     RetryClass,
     RpcName,
+    RpcPolicy,
     rejection_reason,
 )
 
 if TYPE_CHECKING:
+    from sprut.v1.collective_pb2_grpc import CollectiveServiceAsyncStub
     from sprut.v1.registry_pb2_grpc import NodeRegistryServiceAsyncStub
+
+type AnyRpc = RpcName | CollectiveRpc
 
 type Sleep = Callable[[float], Awaitable[None]]
 """Waits the given seconds (asyncio.sleep; a fake in tests)."""
@@ -56,7 +67,7 @@ def full_jitter(upper: float) -> float:
 class RpcError(Exception):
     """A node RPC failed with a gRPC status; ``reason_code`` is "" when the status has none."""
 
-    def __init__(self, rpc: RpcName, code: grpc.StatusCode, reason_code: str) -> None:
+    def __init__(self, rpc: AnyRpc, code: grpc.StatusCode, reason_code: str) -> None:
         super().__init__(f"{rpc} failed: {code.name} {reason_code}".rstrip())
         self.rpc = rpc
         self.code = code
@@ -86,7 +97,7 @@ class CoordinatorUnreachable(Exception):
 
     reason_code: Final = ReasonCode.COORDINATOR_UNREACHABLE
 
-    def __init__(self, rpc: RpcName) -> None:
+    def __init__(self, rpc: AnyRpc) -> None:
         super().__init__(f"{rpc}: coordinator unreachable")
         self.rpc = rpc
 
@@ -145,7 +156,7 @@ def reason_code_from_status_details(details: bytes) -> str:
     return ""
 
 
-def _reason_code(rpc: RpcName, error: grpc.aio.AioRpcError) -> str:
+def _reason_code(rpc: AnyRpc, error: grpc.aio.AioRpcError) -> str:
     for key, value in error.trailing_metadata() or ():
         if key == _STATUS_DETAILS_KEY and isinstance(value, bytes):
             reason = reason_code_from_status_details(value)
@@ -183,7 +194,54 @@ def secure_channel(
 # --- Client ------------------------------------------------------------------------
 
 
-class RegistryClient:
+def _policy(rpc: AnyRpc) -> RpcPolicy:
+    if isinstance(rpc, CollectiveRpc):
+        return COLLECTIVE_RPC_POLICIES[rpc]
+    return RPC_POLICIES[rpc]
+
+
+class _PolicyClient:
+    """One RPC attempt with its deadline, and the retries of its retry class."""
+
+    def __init__(self, *, sleep: Sleep, jitter: Jitter = full_jitter) -> None:
+        self._sleep = sleep
+        self._jitter = jitter
+
+    async def _attempt[Req: Message, Resp: Message](
+        self,
+        rpc: AnyRpc,
+        method: grpc.aio.UnaryUnaryMultiCallable[Req, Resp],
+        request: Req,
+    ) -> Resp:
+        timeout = _policy(rpc).deadline_ms / 1000
+        try:
+            return await method(request, timeout=timeout)
+        except grpc.aio.AioRpcError as exc:
+            raise RpcError(rpc, exc.code(), _reason_code(rpc, exc)) from None
+
+    async def _call[Req: Message, Resp: Message](
+        self,
+        rpc: AnyRpc,
+        method: grpc.aio.UnaryUnaryMultiCallable[Req, Resp],
+        request: Req,
+    ) -> Resp:
+        retries = 0 if _policy(rpc).retry == RetryClass.NEVER else MAX_RETRIES
+        backoff_ms = RETRY_BACKOFF_INITIAL_MS
+        attempt = 0
+        while True:
+            try:
+                return await self._attempt(rpc, method, request)
+            except RpcError as exc:
+                if not exc.transient or retries == 0:
+                    raise
+                if attempt >= retries:
+                    raise CoordinatorUnreachable(rpc) from exc
+            attempt += 1
+            await self._sleep(self._jitter(backoff_ms / 1000))
+            backoff_ms = min(backoff_ms * 2, RETRY_BACKOFF_MAX_MS)
+
+
+class RegistryClient(_PolicyClient):
     """The node-scoped RPCs with the deadline and retry policy of each (RPC_POLICIES)."""
 
     def __init__(
@@ -193,9 +251,8 @@ class RegistryClient:
         sleep: Sleep,
         jitter: Jitter = full_jitter,
     ) -> None:
+        super().__init__(sleep=sleep, jitter=jitter)
         self._stub = stub
-        self._sleep = sleep
-        self._jitter = jitter
 
     @classmethod
     def for_channel(cls, channel: grpc.aio.Channel, *, sleep: Sleep) -> RegistryClient:
@@ -237,35 +294,40 @@ class RegistryClient:
     ) -> registry_pb2.LeaveNodeResponse:
         return await self._call(RpcName.LEAVE_NODE, self._stub.LeaveNode, request)
 
-    async def _attempt[Req: Message, Resp: Message](
-        self,
-        rpc: RpcName,
-        method: grpc.aio.UnaryUnaryMultiCallable[Req, Resp],
-        request: Req,
-    ) -> Resp:
-        timeout = RPC_POLICIES[rpc].deadline_ms / 1000
-        try:
-            return await method(request, timeout=timeout)
-        except grpc.aio.AioRpcError as exc:
-            raise RpcError(rpc, exc.code(), _reason_code(rpc, exc)) from None
 
-    async def _call[Req: Message, Resp: Message](
+class CollectiveClient(_PolicyClient):
+    """CollectiveService on the node's mTLS channel (docs/collectives.md 2): deadline 5 s,
+    idempotent retries; a retry carries the same request (request_id or plan)."""
+
+    def __init__(
         self,
-        rpc: RpcName,
-        method: grpc.aio.UnaryUnaryMultiCallable[Req, Resp],
-        request: Req,
-    ) -> Resp:
-        retries = 0 if RPC_POLICIES[rpc].retry == RetryClass.NEVER else MAX_RETRIES
-        backoff_ms = RETRY_BACKOFF_INITIAL_MS
-        attempt = 0
-        while True:
-            try:
-                return await self._attempt(rpc, method, request)
-            except RpcError as exc:
-                if not exc.transient or retries == 0:
-                    raise
-                if attempt >= retries:
-                    raise CoordinatorUnreachable(rpc) from exc
-            attempt += 1
-            await self._sleep(self._jitter(backoff_ms / 1000))
-            backoff_ms = min(backoff_ms * 2, RETRY_BACKOFF_MAX_MS)
+        stub: CollectiveServiceAsyncStub,
+        *,
+        sleep: Sleep,
+        jitter: Jitter = full_jitter,
+    ) -> None:
+        super().__init__(sleep=sleep, jitter=jitter)
+        self._stub = stub
+
+    @classmethod
+    def for_channel(cls, channel: grpc.aio.Channel, *, sleep: Sleep) -> CollectiveClient:
+        return cls(collective_pb2_grpc.CollectiveServiceStub(channel), sleep=sleep)
+
+    async def report_network_plan(
+        self, request: collective_pb2.ReportNetworkPlanRequest
+    ) -> collective_pb2.ReportNetworkPlanResponse:
+        return await self._call(
+            CollectiveRpc.REPORT_NETWORK_PLAN, self._stub.ReportNetworkPlan, request
+        )
+
+    async def report_network_probe(
+        self, request: collective_pb2.ReportNetworkProbeRequest
+    ) -> collective_pb2.ReportNetworkProbeResponse:
+        return await self._call(
+            CollectiveRpc.REPORT_NETWORK_PROBE, self._stub.ReportNetworkProbe, request
+        )
+
+    async def report_attempt(
+        self, request: collective_pb2.ReportAttemptRequest
+    ) -> collective_pb2.ReportAttemptResponse:
+        return await self._call(CollectiveRpc.REPORT_ATTEMPT, self._stub.ReportAttempt, request)

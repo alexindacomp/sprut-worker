@@ -21,8 +21,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
+import grpc
+
 from sprut.v1 import registry_pb2
-from sprut_worker.agent.agent import Agent, AgentOutcome, PreflightEvaluator, ProfileTaskHandler
+from sprut_worker.agent.agent import (
+    Agent,
+    AgentClock,
+    AgentOutcome,
+    PreflightEvaluator,
+    ProfileTaskHandler,
+)
+from sprut_worker.agent.attempts import SubprocessLauncher
+from sprut_worker.agent.collectives import CollectiveHandler
 from sprut_worker.agent.commands import CommandLedger
 from sprut_worker.agent.config import AgentConfig, ConfigError, load_config, read_limited
 from sprut_worker.agent.contract import CAPABILITIES_SCHEMA_VERSION
@@ -32,12 +42,13 @@ from sprut_worker.agent.identity import (
     read_boot_id,
     verify_key_pair,
 )
+from sprut_worker.agent.network import HostPlanSource, NetworkSettings, Prober, ProbeResponders
 from sprut_worker.agent.preflight import AgentPreflight
-from sprut_worker.agent.profiling import SupervisedProfileHandler
-from sprut_worker.agent.rpc import RegistryClient, secure_channel
+from sprut_worker.agent.profiling import SupervisedProfileHandler, child_environment
+from sprut_worker.agent.rpc import CollectiveClient, RegistryClient, secure_channel
 from sprut_worker.agent.supervisor import ChildRunner, Supervisor
 from sprut_worker.agent.worker import apply_probe, probe_worker
-from sprut_worker.benchmark.protocol import ProbeResult
+from sprut_worker.benchmark.protocol import DeviceKind, ProbeResult
 
 LEDGER_FILE: Final = "commands.json"
 _LOG = logging.getLogger("sprut_worker.agent")
@@ -65,6 +76,41 @@ def configure_logging() -> None:
     root.handlers[:] = [handler]
     root.setLevel(logging.INFO)
     root.propagate = False
+
+
+def collective_handler(
+    config: AgentConfig,
+    capabilities: registry_pb2.NodeCapabilities,
+    channel: grpc.aio.Channel,
+    clock: AgentClock,
+) -> CollectiveHandler | None:
+    """The S2 side of the agent when ``collectives`` is configured (Linux host network)."""
+    if config.collectives is None or config.peer_network is None:
+        return None
+    settings = NetworkSettings(
+        config.peer_network, config.collectives.tcpstore_port, config.collectives.gloo_probe_port
+    )
+    threads = capabilities.budget.cpu_threads or None
+    return CollectiveHandler(
+        service=CollectiveClient.for_channel(channel, sleep=clock.sleep),
+        node_id=capabilities.node_id,
+        boot_id=capabilities.boot_id,
+        plan_source=HostPlanSource(
+            node_id=capabilities.node_id,
+            boot_id=capabilities.boot_id,
+            engine_backend=capabilities.engine.backend,
+            settings=settings,
+            coordinator_address=config.coordinator_address,
+        ),
+        responders=ProbeResponders(
+            capabilities.node_id, monotonic=clock.monotonic, sleep=clock.sleep
+        ),
+        prober=Prober(monotonic=clock.monotonic, sleep=clock.sleep),
+        launcher=SubprocessLauncher(),
+        trainer_env=child_environment(threads, DeviceKind.CPU),
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+    )
 
 
 def capabilities_for(
@@ -144,6 +190,7 @@ async def run_agent(
     )
     del private_key
     async with channel:
+        clock = AgentClock()
         agent = Agent(
             registry=RegistryClient.for_channel(channel, sleep=asyncio.sleep),
             capabilities=capabilities,
@@ -151,6 +198,8 @@ async def run_agent(
             preflight=preflight,
             handler=handler,
             owner_label=config.owner_label,
+            clock=clock,
+            collectives=collective_handler(config, capabilities, channel, clock),
         )
         if stop is not None:
             return await agent.run(stop)

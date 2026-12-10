@@ -25,6 +25,7 @@ from google.protobuf import message as _message
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
+from sprut.v1 import collective_pb2 as _collective_pb2
 import builtins as _builtins
 import sys
 import typing as _typing
@@ -671,7 +672,10 @@ class HeartbeatRequest(_message.Message):
     smaller value is stale and ignored.
     """
     attempt_id: _builtins.str
-    """Current attempt (S3); empty in S1."""
+    """The attempt this node is part of (S2, docs/collectives.md 7): the
+    attempt between PrepareAttempt and its end on this node; empty when none.
+    Informative: a heartbeat never changes an attempt.
+    """
     def __init__(
         self,
         *,
@@ -767,7 +771,8 @@ Global___PollCommandsResponse: _TypeAlias = PollCommandsResponse  # noqa: Y015
 @_typing.final
 class Command(_message.Message):
     """A command for the agent (03-CONTRACTS 4: every command has a request_id and
-    a digest).
+    a digest). S2 (docs/collectives.md) adds the network preflight round and
+    the attempt commands of 03-CONTRACTS 3.
     """
 
     DESCRIPTOR: _descriptor.Descriptor
@@ -775,6 +780,10 @@ class Command(_message.Message):
     REQUEST_ID_FIELD_NUMBER: _builtins.int
     DIGEST_FIELD_NUMBER: _builtins.int
     PROFILE_TASK_FIELD_NUMBER: _builtins.int
+    NETWORK_PROBE_FIELD_NUMBER: _builtins.int
+    PREPARE_ATTEMPT_FIELD_NUMBER: _builtins.int
+    START_ATTEMPT_FIELD_NUMBER: _builtins.int
+    ABORT_ATTEMPT_FIELD_NUMBER: _builtins.int
     request_id: _builtins.str
     """Unique per command; a repeat never starts a second execution."""
     digest: _builtins.str
@@ -784,18 +793,36 @@ class Command(_message.Message):
     """
     @_builtins.property
     def profile_task(self) -> Global___ProfileTask: ...
+    @_builtins.property
+    def network_probe(self) -> _collective_pb2.NetworkProbe:
+        """Network preflight round (JSON form kind "network_probe")."""
+
+    @_builtins.property
+    def prepare_attempt(self) -> _collective_pb2.AttemptPlan:
+        """PrepareAttempt: the AttemptPlan (kind "attempt_plan"); digest = plan
+        digest.
+        """
+
+    @_builtins.property
+    def start_attempt(self) -> _collective_pb2.StartAttempt: ...
+    @_builtins.property
+    def abort_attempt(self) -> _collective_pb2.AbortAttempt: ...
     def __init__(
         self,
         *,
         request_id: _builtins.str = ...,
         digest: _builtins.str = ...,
         profile_task: Global___ProfileTask | None = ...,
+        network_probe: _collective_pb2.NetworkProbe | None = ...,
+        prepare_attempt: _collective_pb2.AttemptPlan | None = ...,
+        start_attempt: _collective_pb2.StartAttempt | None = ...,
+        abort_attempt: _collective_pb2.AbortAttempt | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["payload", b"payload", "profile_task", b"profile_task"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["abort_attempt", b"abort_attempt", "network_probe", b"network_probe", "payload", b"payload", "prepare_attempt", b"prepare_attempt", "profile_task", b"profile_task", "start_attempt", b"start_attempt"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["digest", b"digest", "payload", b"payload", "profile_task", b"profile_task", "request_id", b"request_id"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["abort_attempt", b"abort_attempt", "digest", b"digest", "network_probe", b"network_probe", "payload", b"payload", "prepare_attempt", b"prepare_attempt", "profile_task", b"profile_task", "request_id", b"request_id", "start_attempt", b"start_attempt"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
-    _WhichOneofReturnType_payload: _TypeAlias = _typing.Literal["profile_task"]  # noqa: Y015
+    _WhichOneofReturnType_payload: _TypeAlias = _typing.Literal["profile_task", "network_probe", "prepare_attempt", "start_attempt", "abort_attempt"]  # noqa: Y015
     _WhichOneofArgType_payload: _TypeAlias = _typing.Literal["payload", b"payload"]  # noqa: Y015
     def WhichOneof(self, oneof_group: _WhichOneofArgType_payload) -> _WhichOneofReturnType_payload | None: ...
 

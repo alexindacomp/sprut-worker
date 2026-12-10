@@ -4,6 +4,7 @@
 *
 !requirements/runtime.txt
 !requirements/dev.txt
+!requirements/pytorch-cpu.txt
 !src/sprut/
 !src/sprut_worker/
 **/__pycache__

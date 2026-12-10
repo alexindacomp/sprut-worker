@@ -9,16 +9,17 @@ the coordinator on loopback with that PKI and an accepted set matching the
 agent's worker, runs the agent in-process and reads the registry with the
 operator certificate (ListNodes).
 
-Test doubles: the worker probe (a CPU device and a passing CPU Gloo check),
-the host memory and the route to the peer network, and the torch and
-torchvision versions the agent reads from its environment. The dev
-container has no torch; the coordinator's accepted set requires non-empty
-torch versions, and a passing Gloo check implies torch anyway.
+No torch or Gloo doubles: the agent runs the real worker probe (a CPU
+training step and the single-process CPU Gloo check of the CPU-only torch of
+the image and the dev container) and reports the real torch and torchvision
+versions, which the accepted set names. Test doubles remain only for the host
+memory and the route to the peer network (the dev container has neither).
 """
 
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import ipaddress
 import json
 import os
@@ -38,13 +39,12 @@ from cryptography import x509
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 from sprut.v1 import registry_pb2, registry_pb2_grpc
-from sprut_worker.agent import worker
 from sprut_worker.agent.app import run_agent
 from sprut_worker.agent.config import parse_config
 from sprut_worker.agent.preflight import AgentPreflight, MemoryState
 from sprut_worker.agent.rpc import RegistryClient
 from sprut_worker.agent.supervisor import Supervisor
-from sprut_worker.benchmark.protocol import DeviceKind, GlooCheck, ProbedDevice, ProbeResult
+from sprut_worker.agent.worker import probe_worker
 from tests.agent.pki import NODE_ID, SERVER_NAME, TestCa
 from tests.agent.test_preflight import FakeMemory, FakeRoutes
 
@@ -62,12 +62,9 @@ BOOT_ID: Final = "6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
 OPERATOR: Final = "integration-test"
 IMAGE_DIGEST: Final = "sha256:" + "a" * 64
 AGENT_BUILD_HASH: Final = "b" * 64
-TORCH: Final = {"torch": "2.5.1+cpu", "torchvision": "0.20.1+cpu"}
+# The versions of the installed CPU-only torch (requirements/pytorch-cpu.txt).
+TORCH: Final = {name: importlib.metadata.version(name) for name in ("torch", "torchvision")}
 GIB: Final = 1 << 30
-PROBE: Final = ProbeResult(
-    devices=(ProbedDevice(DeviceKind.CPU, "cpu", available=True),),
-    gloo=GlooCheck(evaluated=True, passed=True, detail="test double"),
-)
 PEER_NETWORK: Final = ipaddress.ip_network("10.8.0.0/24")
 START_DEADLINE_S: Final = 10.0
 STEP_DEADLINE_S: Final = 15.0
@@ -286,10 +283,11 @@ def test_register_preflight_heartbeats_poll_drain_and_leave(
 ) -> None:
     trace = Trace()
     _spy(monkeypatch, trace)
-    monkeypatch.setattr(worker, "_distribution_version", lambda name: TORCH.get(name, ""))
+    probe = asyncio.run(probe_worker(Supervisor(kill_grace_s=0.2), deadline_s=60))
+    assert probe.gloo.passed, probe.gloo.detail
     config = parse_config(_agent_config(coordinator))
     preflight = AgentPreflight(
-        PROBE,
+        probe,
         PEER_NETWORK,
         memory=FakeMemory(MemoryState(limit_bytes=16 * GIB, available_bytes=12 * GIB)),
         routes=FakeRoutes("10.8.0.7"),
@@ -301,7 +299,7 @@ def test_register_preflight_heartbeats_poll_drain_and_leave(
             run_agent(
                 config,
                 preflight=preflight,
-                probe=PROBE,
+                probe=probe,
                 supervisor=Supervisor(kill_grace_s=0.2),
                 boot_id=BOOT_ID,
                 stop=stop,

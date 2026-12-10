@@ -5,17 +5,20 @@ step on it inside the container (21-DEVICE-AND-LOAD-POLICY 2; Device in
 registry.proto); a device name or ``is_available()`` is not enough.
 
 - CPU: one training step of the MLP fixture on the CPU backend.
-- CUDA: with torch, one training step per CUDA device; without torch (S1
-  image) an NVIDIA device node in the container is listed as an unusable
-  CUDA device (it cannot be verified), and without one no CUDA is listed.
-- CPU Gloo (preflight ``cpu_gloo``): a single-process Gloo group with an
-  all_reduce; without torch it is not evaluated (and never passes).
+- CUDA: with torch, one training step per CUDA device; the image carries the
+  CPU-only torch build, so torch sees no CUDA device and an NVIDIA device
+  node in the container is listed as an unusable CUDA device (it cannot be
+  verified); without one no CUDA is listed. Without torch at all the same holds.
+- CPU Gloo (preflight ``cpu_gloo``): a single-process Gloo group (HashStore,
+  bounded by GLOO_TIMEOUT_S) with an all_reduce; without torch it is not
+  evaluated (and never passes).
 
 It runs in a child process because a broken driver can crash or hang it.
 """
 
 from __future__ import annotations
 
+import datetime
 import importlib
 import re
 from pathlib import Path
@@ -32,6 +35,9 @@ from sprut_worker.benchmark.protocol import (
 from sprut_worker.benchmark.workloads import MLP_FIXTURE
 
 NO_TORCH = "torch is not installed in the worker"
+# Bound of the single-process Gloo group's setup and all_reduce; the whole
+# probe child also runs under the supervisor's deadline.
+GLOO_TIMEOUT_S = 10
 _NVIDIA_NODE = re.compile(r"nvidia[0-9]+")
 
 
@@ -118,7 +124,13 @@ def probe_gloo(torch: Any | None) -> GlooCheck:
         dist = torch.distributed
         if not dist.is_available() or not dist.is_gloo_available():
             return GlooCheck(evaluated=True, passed=False, detail="torch has no Gloo backend")
-        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+        dist.init_process_group(
+            "gloo",
+            store=dist.HashStore(),
+            rank=0,
+            world_size=1,
+            timeout=datetime.timedelta(seconds=GLOO_TIMEOUT_S),
+        )
         try:
             tensor = torch.ones(1)
             dist.all_reduce(tensor)

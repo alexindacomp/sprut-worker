@@ -7,6 +7,10 @@ bytes, and the last STDERR_TAIL_BYTES of its stderr are kept for the log.
 
 - Deadline: SIGTERM to the whole group, then SIGKILL after ``kill_grace_s``.
 - Output above its limit: SIGKILL to the group at once.
+- Once ``run`` stops collecting stdout (deadline, output above its limit,
+  cancellation), the rest of it is read and dropped until the end: a paused
+  pipe reader never sees its end, and ``Process.wait()`` returns only once
+  every pipe of the child is closed (Python 3.12), so the reap would never end.
 - Always, whatever happened (normal exit, error, cancellation of the caller):
   SIGKILL to the group, so no grandchild survives, and the child is reaped
   before ``run`` returns or raises; a cancelled ``run`` re-raises the
@@ -36,8 +40,8 @@ from typing import Final, Protocol
 STDERR_TAIL_BYTES: Final = 8192
 KILL_GRACE_S: Final = 2.0
 _CHUNK: Final = 65536
-# How long the stderr reader may still run after the group is gone.
-_STDERR_DRAIN_S: Final = 1.0
+# How long a pipe reader may still run after the group is gone.
+_DRAIN_S: Final = 1.0
 
 
 class ChildEnd(StrEnum):
@@ -95,6 +99,19 @@ async def _read_tail(stream: asyncio.StreamReader, tail: bytearray, limit: int) 
         del tail[:-limit]
 
 
+async def _discard(stream: asyncio.StreamReader) -> None:
+    while await stream.read(_CHUNK):
+        pass
+
+
+async def _finish(reader: asyncio.Task[None]) -> None:
+    # The pipes close when the last process of the group is gone.
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(asyncio.shield(reader), _DRAIN_S)
+    reader.cancel()
+    await asyncio.gather(reader, return_exceptions=True)
+
+
 async def _feed(stream: asyncio.StreamWriter, data: bytes) -> None:
     # A child that exits without reading its stdin is judged by its result.
     with contextlib.suppress(BrokenPipeError, ConnectionResetError):
@@ -106,7 +123,10 @@ async def _feed(stream: asyncio.StreamWriter, data: bytes) -> None:
 
 
 async def _reap(process: asyncio.subprocess.Process) -> None:
-    """SIGKILL to the group and wait for the child, even if the caller is cancelled meanwhile."""
+    """SIGKILL to the group and wait for the child, even if the caller is cancelled meanwhile.
+
+    Ends only while both output pipes are being read (see the module docstring).
+    """
     _signal_group(process.pid, signal.SIGKILL)
     cancelled = False
     while True:
@@ -148,6 +168,7 @@ class Supervisor:
             raise RuntimeError("the child has no pipes")  # pragma: no cover - PIPE was asked
         tail = bytearray()
         stderr_reader = asyncio.create_task(_read_tail(process.stderr, tail, self._tail_bytes))
+        stdout_drain: asyncio.Task[None] | None = None
         end = ChildEnd.EXITED
         stdout = b""
         try:
@@ -158,16 +179,16 @@ class Supervisor:
                     await process.wait()
             except TimeoutError:
                 end, stdout = ChildEnd.DEADLINE, b""
+                stdout_drain = asyncio.create_task(_discard(process.stdout))
                 await self._terminate(process)
             except _OutputTooLarge:
                 end, stdout = ChildEnd.OVERSIZE, b""
         finally:
+            if stdout_drain is None:  # output above its limit, cancellation, or read to its end
+                stdout_drain = asyncio.create_task(_discard(process.stdout))
             await _reap(process)
-            # The pipes close when the last process of the group is gone.
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(asyncio.shield(stderr_reader), _STDERR_DRAIN_S)
-            stderr_reader.cancel()
-            await asyncio.gather(stderr_reader, return_exceptions=True)
+            await _finish(stdout_drain)
+            await _finish(stderr_reader)
         returncode = process.returncode
         if returncode is None:  # pragma: no cover - _reap waited for it
             raise RuntimeError("the child was not reaped")

@@ -7,8 +7,10 @@ deadlines and grace periods are short so the file runs in a few seconds.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import signal
+import subprocess
 import sys
 import time
 from collections.abc import Mapping
@@ -16,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from sprut_worker.agent.profiling import benchmark_argv, child_environment
+from sprut_worker.agent.profiling import benchmark_argv, child_environment, library_path
 from sprut_worker.agent.supervisor import ChildEnd, ChildResult, Supervisor
 from sprut_worker.benchmark.protocol import (
     BenchmarkSpec,
@@ -138,11 +140,97 @@ def test_a_child_that_ignores_sigterm_is_killed_after_the_grace_period() -> None
     assert time.monotonic() - started < 3
 
 
+# Runs Supervisor.run in a separate interpreter, so a supervisor that never returns
+# (QA-1) fails the test after ``bound_s`` instead of hanging the whole run.
+_ISOLATED = """
+import asyncio, json, sys
+from sprut_worker.agent.supervisor import Supervisor
+a = json.loads(sys.stdin.read())
+r = asyncio.run(Supervisor(kill_grace_s=a["grace_s"]).run(
+    [sys.executable, "-c", a["code"]], stdin=a["stdin"].encode("latin-1"), env=a["env"],
+    deadline_s=a["deadline_s"], output_limit=a["output_limit"]))
+print(json.dumps({"end": str(r.end), "returncode": r.returncode,
+                  "stdout": r.stdout.decode("latin-1"),
+                  "stderr_tail": r.stderr_tail.decode("latin-1")}))
+"""
+
+
+def _run_isolated(
+    code: str,
+    *,
+    stdin: bytes = b"",
+    deadline_s: float = 5.0,
+    output_limit: int = 1 << 20,
+    bound_s: float = 30.0,
+) -> ChildResult:
+    request = {
+        "code": code,
+        "stdin": stdin.decode("latin-1"),
+        "env": dict(ENV),
+        "grace_s": GRACE_S,
+        "deadline_s": deadline_s,
+        "output_limit": output_limit,
+    }
+    # A fixed argument list: this interpreter and a constant program.
+    runner = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", _ISOLATED],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={"PYTHONPATH": str(library_path()), "LANG": "C.UTF-8"},
+        start_new_session=True,
+    )
+    try:
+        out, err = runner.communicate(json.dumps(request).encode(), timeout=bound_s)
+    except subprocess.TimeoutExpired:
+        os.killpg(runner.pid, signal.SIGKILL)
+        runner.communicate()
+        pytest.fail(f"QA-1: Supervisor.run did not return within {bound_s} s")
+    assert runner.returncode == 0, err.decode("utf-8", "replace")[-2000:]
+    doc = json.loads(out)
+    return ChildResult(
+        ChildEnd(doc["end"]),
+        doc["returncode"],
+        doc["stdout"].encode("latin-1"),
+        doc["stderr_tail"].encode("latin-1"),
+    )
+
+
 def test_output_above_its_limit_ends_the_child() -> None:
-    result = _run("import sys; sys.stdout.write('x' * 1_000_000); sys.exit(0)", output_limit=1000)
+    # Isolated and bounded: this run hung CI when the stdout reader was paused (QA-1).
+    result = _run_isolated(
+        "import sys; sys.stdout.write('x' * 1_000_000); sys.exit(0)", output_limit=1000
+    )
 
     assert (result.end, result.stdout) == (ChildEnd.OVERSIZE, b"")
     assert result.returncode == -signal.SIGKILL
+
+
+def test_output_above_its_limit_ends_the_child_while_its_stdout_reader_is_paused(
+    tmp_path: Path,
+) -> None:
+    # Deterministic form of the CI hang: the child writes 196 000 bytes (the stdout
+    # transport buffers more than 2 x 64 KiB and pauses) before it reads its 200 000-byte
+    # stdin, so the supervisor reads stdout only once the reader is already paused.
+    pid_file = tmp_path / "pid"
+    code = (
+        f"import os, sys, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
+        "sys.stdout.write('x' * 196000); sys.stdout.flush(); "
+        "sys.stdin.buffer.read(); time.sleep(60)"
+    )
+    try:
+        result = _run_isolated(
+            code, stdin=b"y" * 200_000, deadline_s=8.0, output_limit=1000, bound_s=10.0
+        )
+    finally:
+        # Whatever the supervisor did, its child got SIGKILL and is gone.
+        assert gone(int(pid_file.read_text(encoding="ascii")))
+
+    assert (result.end, result.returncode, result.stdout) == (
+        ChildEnd.OVERSIZE,
+        -signal.SIGKILL,
+        b"",
+    )
 
 
 def test_a_child_that_does_not_read_its_stdin_is_judged_by_its_result() -> None:

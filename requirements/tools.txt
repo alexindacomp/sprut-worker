@@ -21,3 +21,4 @@ uv==0.13.13 \
     --hash=sha256:ee224b944845c4ce7cb87e89e46fd6df93f18535809166150ebf605a03ed1a1c \
     --hash=sha256:f277dce8e056d98dc9733acac201456456aaf048b439489ecaeb3d5d995adb36
     # via -r requirements/tools.in
+    # from https://pypi.org/simple

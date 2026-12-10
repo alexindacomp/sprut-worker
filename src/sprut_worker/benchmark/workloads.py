@@ -8,10 +8,11 @@ measuring (docs/node-registry.md 7, REJECTED). Nothing is downloaded and no
 model weights are shipped: the fixture builds its parameters and data from
 seeds.
 
-S1 fixture: torch is not in the image yet, so the CPU workload is a small
-MLP in pure Python; it computes in IEEE double precision, hence dtype
-"float64". The real training workloads replace it once torch is in the image
-(their hashes differ, so profiles of the fixture are never reused for them).
+S1 fixture: the CPU workload is a small MLP in pure Python (defined before
+torch was in the image, and kept torch-free so a CPU benchmark child stays
+small under RLIMIT_AS); it computes in IEEE double precision, hence dtype
+"float64". The real training workloads (S3, with torch) replace it (their
+hashes differ, so profiles of the fixture are never reused for them).
 """
 
 from __future__ import annotations
