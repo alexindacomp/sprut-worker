@@ -17,6 +17,9 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "grpcio>=1.86.0",
     "protobuf>=7.37.0",
+    # X.509 parsing of the mounted node certificate (node_id from its URI SAN,
+    # docs/node-registry.md 2); also builds the test PKI.
+    "cryptography>=51.0.1",
 ]
 
 [dependency-groups]
@@ -61,4 +64,7 @@ testpaths = ["tests"]
 pythonpath = ["src", "."]
 addopts = ["-q", "--strict-markers", "--strict-config", "--import-mode=importlib", "-p", "no:cacheprovider"]
 xfail_strict = true
+markers = [
+    "integration: needs a sprut-coordinator binary in SPRUT_COORDINATOR_BIN (scripts/integration.sh); skipped without it",
+]
 filterwarnings = ["error"]

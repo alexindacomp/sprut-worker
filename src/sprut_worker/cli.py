@@ -1,6 +1,7 @@
 """Command line of the worker image.
 
-Only ``version`` exists so far; the node agent/supervisor commands come later.
+``version`` prints the versions; ``agent --config <file>`` runs the node agent
+(sprut_worker.agent) until it is stopped or its registration ends.
 """
 
 from __future__ import annotations
@@ -8,6 +9,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 from typing import TextIO
 
 from sprut import CONTRACTS_VERSION
@@ -25,6 +27,10 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=PROG, description="Sprut worker image.")
     commands = parser.add_subparsers(dest="command", required=True, metavar="<command>")
     commands.add_parser("version", help="print the worker and contracts versions")
+    agent = commands.add_parser("agent", help="run the node agent (JSON logs on stderr)")
+    agent.add_argument(
+        "--config", required=True, type=Path, metavar="FILE", help="agent configuration (JSON)"
+    )
     return parser
 
 
@@ -35,4 +41,9 @@ def main(argv: Sequence[str] | None = None, stdout: TextIO | None = None) -> int
     if args.command == "version":
         out.write(version_text())
         return 0
+    if args.command == "agent":
+        # Imported here so that ``version`` does not load gRPC and the TLS stack.
+        from sprut_worker.agent.app import main as agent_main
+
+        return agent_main(args.config)
     raise AssertionError(f"unhandled command {args.command!r}")  # pragma: no cover

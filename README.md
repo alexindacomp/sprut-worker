@@ -15,9 +15,11 @@ and an image whose only command is `version`.
 | Path | Content |
 |---|---|
 | `src/sprut_worker/` | The worker package; `python -m sprut_worker version` |
+| `src/sprut_worker/agent/` | Node agent (S1, sprut-worker#2): mTLS `NodeRegistryService` client, register/preflight/heartbeat/poll/drain/leave, command digest and request_id dedup, supervisor (benchmark as a child with deadline, limits, output cap, process-group kill), preflight checks, device selection, profile statistics and freshness; `python -m sprut_worker agent --config <file>` (JSON config, see `agent/config.py`) |
+| `src/sprut_worker/benchmark/` | Benchmark child (standard library only): `python -m sprut_worker.benchmark run` (spec on stdin, result on stdout) and `probe` (devices, CPU Gloo); S1 CPU workload is a pure-Python MLP fixture, the CUDA backend and the T15 timing check need torch. The fake benchmark is selected only by the agent config `test_mode.fake_benchmark` (tests) |
 | `src/sprut/` | **Generated** from `contracts/proto` by `scripts/gen-proto.sh` (package `sprut.v1`: messages, gRPC stubs, `.pyi` type stubs; `sprut.CONTRACTS_VERSION`). Never edit by hand |
 | `contracts/` | Git submodule [`sprut-contracts`](https://github.com/alexindacomp/sprut-contracts), pinned to a release tag (v0.9.0) |
-| `tests/` | pytest; `tests/conformance/vectors.py` loads `contracts/test-vectors` |
+| `tests/` | pytest; `tests/conformance/vectors.py` loads `contracts/test-vectors`; `tests/integration` needs a coordinator binary (`scripts/integration.sh`) |
 | `requirements/` | Hashed locks written by `scripts/lock.sh`: `runtime.txt` (image), `dev.txt` (toolchain), `tools.txt` (uv, the resolver) |
 | `Dockerfile` | Stages `deps`, `dev` (toolchain for `scripts/dev.sh`, not shipped) and `runtime` (the image, default target) |
 | `scripts/` | `dev.sh`, `check.sh`, `gen-proto.sh`, `lock.sh` |
@@ -87,6 +89,25 @@ image; uv itself is installed there from `requirements/tools.txt` with
 `--require-hashes`. The dev lock is resolved with `runtime.txt` as constraints,
 so tests run against exactly the versions the image ships. Every install (image,
 dev container, CI) is `pip install --require-hashes --no-deps --only-binary :all:`.
+
+### Integration test with the coordinator
+
+```sh
+scripts/integration.sh                                   # working copy ../SprutCoordinator
+scripts/integration.sh --coordinator <path> [pytest args]
+```
+
+`tests/integration` runs the agent against the real `sprut-coordinator` over
+mutual TLS (throw-away PKI, loopback, the operator certificate reads
+`ListNodes`): register, preflight READY, heartbeats, a held command poll,
+drain and leave. `integration.sh` builds a static coordinator binary with the
+host Go (`$GO`, else `/usr/local/go/bin/go`) into a temporary directory, reading
+the working copy only, and runs `pytest -m integration` in the dev container with
+the binary mounted read-only (`SPRUT_COORDINATOR_BIN`). Without that variable
+the tests are skipped, so `scripts/check.sh` and CI skip them. CI does not run
+them: the coordinator repository is private. Not covered yet: a ProfileTask
+round trip, because the coordinator binary has no way to enqueue a command (no
+RPC by sprut-contracts#19 CR-6, no CLI).
 
 ### Image
 
