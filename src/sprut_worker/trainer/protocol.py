@@ -6,7 +6,8 @@ stdin::
 
     {"protocol": 1, "plan": {<AttemptPlan JSON form, kind attempt_plan>},
      "plan_digest": "<object_hash of plan>", "rank": 0,
-     "tcpstore_bind_ip": "192.168.1.11", "gloo_interface": "eth0", "fault": null}
+     "tcpstore_bind_ip": "192.168.1.11", "gloo_interface": "eth0",
+     "gloo_bind_ip": "192.168.1.11", "fault": null}
 
 - ``plan`` is the AttemptPlan in its JSON form (docs/collectives.md 2 and 5.1;
   vector object-hash-attempt-plan): every field by its Protobuf name, enums
@@ -19,9 +20,21 @@ stdin::
   TCPStore listens on it at ``plan.rendezvous_port``.
 - ``gloo_interface``: the NetworkPlan's ``gloo_interface``; the trainer sets
   GLOO_SOCKET_IFNAME to it.
+- ``gloo_bind_ip``: the exact bind address of the NetworkPlan's ``gloo``
+  endpoint. Gloo binds the address of its interface, so after the process
+  group init the trainer checks that every socket it listens on is bound to
+  ``gloo_bind_ip`` (or, on rank 0, ``tcpstore_bind_ip``), else TRAINER_FAILED
+  (docs/collectives.md 3, exact binds).
 - ``fault``: tests only, never set by the agent: ``tensors`` makes the
   trainer build another tensor list than the plan's (T25), ``status_at``
-  makes it report a status code at one status collective.
+  makes it report a status code at one status collective. A spec with a
+  fault is malformed unless the trainer's environment has the harness
+  switch TEST_FAULTS_ENV=1, which the agent never sets (its trainer
+  environment is an allowlist).
+
+The agent also passes its own pid in AGENT_PID_ENV: the trainer compares it
+with getppid() after PR_SET_PDEATHSIG, so an agent that died before the
+prctl is detected (the parent is then a reaper) and the trainer stops.
 
 The trainer writes JSON lines (Events, each at most MAX_EVENT_BYTES) to
 stdout: ``joined`` once it joined the process group (TCPStore connected,
@@ -45,6 +58,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Final
 
+from sprut_worker.addresses import canonical_ip
 from sprut_worker.agent.canonical_json import CanonicalJsonError, object_hash
 from sprut_worker.benchmark.protocol import ProtocolError, dumps, loads
 from sprut_worker.trainer import contract as c
@@ -63,6 +77,11 @@ PROGRESS_INTERVAL_S: Final = 0.5
 EXIT_OK: Final = 0
 EXIT_USAGE: Final = 2
 EXIT_FAILED: Final = 4
+
+# The agent's pid (decimal), set by the agent in the trainer's environment.
+AGENT_PID_ENV: Final = "SPRUT_AGENT_PID"
+# The test harness switch that admits ``fault`` in a spec ("1"); never set by the agent.
+TEST_FAULTS_ENV: Final = "SPRUT_TRAINER_TEST_FAULTS"
 
 
 def trainer_argv() -> list[str]:
@@ -106,10 +125,7 @@ def _object(value: Any, where: str, names: set[str]) -> Mapping[str, Any]:
 
 
 def _canonical_ip(value: str) -> bool:
-    try:
-        return str(ipaddress.ip_address(value)) == value
-    except ValueError:
-        return False
+    return canonical_ip(value) is not None
 
 
 def bounded_detail(value: str) -> str:
@@ -364,6 +380,7 @@ class TrainerSpec:
     rank: int
     tcpstore_bind_ip: str
     gloo_interface: str
+    gloo_bind_ip: str
     fault: Fault | None = None
 
     def to_bytes(self) -> bytes:
@@ -375,15 +392,30 @@ class TrainerSpec:
                 "rank": self.rank,
                 "tcpstore_bind_ip": self.tcpstore_bind_ip,
                 "gloo_interface": self.gloo_interface,
+                "gloo_bind_ip": self.gloo_bind_ip,
                 "fault": None if self.fault is None else self.fault.to_json(),
             }
         )
 
     @classmethod
-    def from_bytes(cls, raw: bytes) -> tuple[TrainerSpec, TrainerPlan]:
-        """The spec and its checked plan; ProtocolError (PlanError for the plan) otherwise."""
+    def from_bytes(
+        cls, raw: bytes, *, faults_allowed: bool = False
+    ) -> tuple[TrainerSpec, TrainerPlan]:
+        """The spec and its checked plan; ProtocolError (PlanError for the plan) otherwise.
+
+        A ``fault`` is accepted only with ``faults_allowed`` (the test harness
+        switch TEST_FAULTS_ENV): a production trainer never runs one.
+        """
         doc = loads(raw, MAX_SPEC_BYTES, "spec")
-        names = {"protocol", "plan", "plan_digest", "rank", "tcpstore_bind_ip", "gloo_interface"}
+        names = {
+            "protocol",
+            "plan",
+            "plan_digest",
+            "rank",
+            "tcpstore_bind_ip",
+            "gloo_interface",
+            "gloo_bind_ip",
+        }
         _object(doc, "spec", names | {"fault"})
         if doc["protocol"] != PROTOCOL_VERSION or isinstance(doc["protocol"], bool):
             raise ProtocolError("spec has another protocol version")
@@ -401,8 +433,13 @@ class TrainerSpec:
         interface = _str(doc["gloo_interface"], "spec.gloo_interface", 15)
         if not c.INTERFACE_PATTERN.fullmatch(interface):
             raise ProtocolError("spec.gloo_interface is not an interface name")
+        gloo_ip = _str(doc["gloo_bind_ip"], "spec.gloo_bind_ip", 64)
+        if not _canonical_ip(gloo_ip) or ipaddress.ip_address(gloo_ip).is_unspecified:
+            raise ProtocolError("spec.gloo_bind_ip is not an exact address")
+        if doc["fault"] is not None and not faults_allowed:
+            raise ProtocolError("spec.fault is set outside the test harness")
         fault = None if doc["fault"] is None else Fault.from_json(doc["fault"])
-        spec = cls(doc["plan"], digest, rank, bind_ip, interface, fault)
+        spec = cls(doc["plan"], digest, rank, bind_ip, interface, gloo_ip, fault)
         return spec, plan
 
 

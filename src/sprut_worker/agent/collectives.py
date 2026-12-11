@@ -19,11 +19,20 @@ of the CommandGate and reports through CollectiveService:
   attempt runs (AbortAttempt preempts); STARTED, FAILED and COMPLETED are
   reported from the trainer's watcher.
 
-A report that could not be delivered (COORDINATOR_UNREACHABLE) is sent
-again when its command is delivered again. An agent restarted within the
-boot never adopts an earlier trainer: a repeated PrepareAttempt or
-StartAttempt of an attempt this process does not know is FAILED with
-TRAINER_FAILED.
+Reports (sprut-contracts 0.10.1, docs/collectives.md 7.1, 7.2 and 9):
+every ReportAttempt answers a command this agent received, with that
+command's request_id, and carries the plan digest the agent received for the
+attempt (PrepareAttempt Command.digest, StartAttempt plan_digest); only an
+ABORTED of an attempt the agent knows from an AbortAttempt alone has an empty
+digest. The coordinator redelivers a command (same request_id and digest) on
+every poll until its report is recorded: a redelivery is a repeat (no new
+trainer, no responder restart) that sends the command's undelivered reports
+again. StartAttempt is redelivered only until STARTED is recorded, so the
+reports of the trainer's watcher (STARTED, then COMPLETED or FAILED) are also
+retried with backoff until delivered, until an AbortAttempt ends the attempt
+or until the registration ends (#8 CR-2). An agent restarted within the boot
+never adopts an earlier trainer: a repeated PrepareAttempt or StartAttempt of
+an attempt this process does not know is FAILED with TRAINER_FAILED.
 """
 
 from __future__ import annotations
@@ -44,7 +53,6 @@ from sprut_worker.agent.attempts import (
     AttemptBook,
     AttemptEnd,
     AttemptRun,
-    AttemptState,
     EndStatus,
     TrainerLauncher,
     agent_plan_violation,
@@ -57,6 +65,7 @@ from sprut_worker.agent.collective_contract import (
     message_violation,
 )
 from sprut_worker.agent.commands import CollectiveCommand, CommandAction, Decision
+from sprut_worker.agent.contract import RETRY_BACKOFF_INITIAL_MS, RETRY_BACKOFF_MAX_MS
 from sprut_worker.agent.json_form import fill_message
 from sprut_worker.agent.network import (
     OwnPlan,
@@ -79,19 +88,21 @@ MAX_PENDING_REPORTS: Final = 16
 _ATTEMPT_PAYLOADS: Final = ("prepare_attempt", "start_attempt", "abort_attempt")
 
 
-@dataclass
+@dataclass(eq=False)
 class _Outbox:
     """The undelivered reports of one request_id, sent one at a time in their order.
 
     The reports of one attempt share the StartAttempt request_id (STARTED, then
-    COMPLETED or FAILED); the coordinator rejects a final report before STARTED
-    (docs/collectives.md 7.2), so a later report never overtakes or replaces an
-    earlier undelivered one.
+    COMPLETED or FAILED); they are sent in that order (the agent keeps sending
+    STARTED before COMPLETED), so a later report never overtakes or replaces an
+    earlier undelivered one. ``ended``: the attempt was aborted, what is left
+    is dropped unsent (the coordinator answers it ``stale``).
     """
 
     rpc: CollectiveRpc
     requests: list[Message] = field(default_factory=list)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    ended: bool = False
 
 
 class CollectiveService(Protocol):
@@ -113,6 +124,9 @@ class CollectiveService(Protocol):
 class PlanSource(Protocol):
     async def detect(self) -> collective_pb2.NetworkPlan | None:
         """The container's current NetworkPlan, or None when it cannot be built."""
+
+    def registration_ended(self) -> None:
+        """The next registration may see another coordinator endpoint (resolve it again)."""
 
 
 def smoke_message(smoke: SmokeResult) -> collective_pb2.SmokeResult:
@@ -155,6 +169,8 @@ class CollectiveHandler:
         self._run: AttemptRun | None = None
         self._run_attempt = ""
         self._pending: OrderedDict[str, _Outbox] = OrderedDict()
+        # attempt_id -> the outbox of its watcher's reports while they are being delivered.
+        self._watched: dict[str, _Outbox] = {}
         self._background: set[asyncio.Task[None]] = set()
 
     # State ------------------------------------------------------------------------
@@ -228,8 +244,9 @@ class CollectiveHandler:
                 self._own = OwnPlan.from_plan(plan)
 
     def registration_ended(self) -> None:
-        """The next registration reports the plan again."""
+        """The next registration reports the plan again (with the endpoint resolved again)."""
         self._reported = None
+        self._plan_source.registration_ended()
 
     # Commands ---------------------------------------------------------------------
 
@@ -321,6 +338,7 @@ class CollectiveHandler:
                 "" if own is None else own.plan_hash,
                 () if own is None else own.allowed_prefixes,
                 self._book.previous(run_id),
+                None if own is None else own.tcpstore,
             )
             return agent_plan_violation(plan, view)
 
@@ -343,11 +361,7 @@ class CollectiveHandler:
         )
         if action == AttemptAction.PREPARE:
             await self._report_attempt(
-                command,
-                run_id,
-                attempt_id,
-                collective_pb2.ATTEMPT_REPORT_STATUS_PREPARED,
-                plan_digest=command.digest,
+                command, run_id, attempt_id, collective_pb2.ATTEMPT_REPORT_STATUS_PREPARED
             )
         elif action == AttemptAction.REJECT_INVALID and violation is not None:
             await self._report_attempt(
@@ -384,7 +398,7 @@ class CollectiveHandler:
             action=action,
         )
         if action == AttemptAction.FAIL_UNKNOWN:
-            self._book.forget_unknown(attempt_id)
+            self._book.forget_unknown(attempt_id, str(start["plan_digest"]))
             await self._report_attempt(
                 command,
                 run_id,
@@ -428,7 +442,7 @@ class CollectiveHandler:
             trainer_plan = parse_plan(dict(plan))
         except PlanError:  # pragma: no cover - the plan passed the same rules on PrepareAttempt
             trainer_plan = None
-        if own is None or rank is None or trainer_plan is None:
+        if own is None or rank is None or trainer_plan is None or not own.gloo_bind_ip:
             self._book.failure(attempt_id)
             await self._report_attempt(
                 command,
@@ -445,6 +459,7 @@ class CollectiveHandler:
             rank,
             own.tcpstore_bind_ip if rank == 0 else "",
             own.gloo_interface,
+            own.gloo_bind_ip,
         )
         env = trainer_environment(
             self._trainer_env, rank, trainer_plan.world_size, trainer_plan, own.gloo_interface
@@ -536,6 +551,10 @@ class CollectiveHandler:
             action=action,
             reason_code=abort["reason_code"],
         )
+        # The watcher's undelivered reports of the attempt are stale now: not retried.
+        watched = self._watched.get(attempt_id)
+        if watched is not None:
+            watched.ended = True
         # A trainer of this attempt is gone before ABORTED, also when it is still being
         # killed after a detected failure (the watchdog of that failure runs on).
         await self._stop_trainer(attempt_id)
@@ -564,12 +583,11 @@ class CollectiveHandler:
             self._event(logging.WARNING, "abort attempt refused", attempt_id=attempt_id)
             return False
         if command.payload == "prepare_attempt":
-            self._book.forget_unknown(attempt_id)
+            self._book.forget_unknown(attempt_id, command.digest)
             status = collective_pb2.ATTEMPT_REPORT_STATUS_REJECTED
         else:
-            record = self._book.get(attempt_id)
-            if record is not None and record.state == AttemptState.PREPARED:
-                record.state = AttemptState.ENDED
+            self._book.end_prepared(attempt_id)
+            self._book.forget_unknown(attempt_id, str(document["plan_digest"]))
             status = collective_pb2.ATTEMPT_REPORT_STATUS_FAILED
         await self._report_attempt(
             command,
@@ -590,7 +608,7 @@ class CollectiveHandler:
         if self._book.get(attempt_id) is not None:
             return False
         run_id = str(document["run_id"])
-        self._book.forget_unknown(attempt_id)
+        self._book.forget_unknown(attempt_id, self._received_digest(command, attempt_id))
         if command.payload == "abort_attempt":
             status = collective_pb2.ATTEMPT_REPORT_STATUS_ABORTED
             reason = ""
@@ -610,6 +628,21 @@ class CollectiveHandler:
 
     # Reports ----------------------------------------------------------------------
 
+    def _received_digest(self, command: CollectiveCommand, attempt_id: str) -> str:
+        """The attempt's plan digest as this agent received it (docs/collectives.md 7.1).
+
+        PrepareAttempt: its Command.digest (the agent recomputed it before
+        PREPARED); StartAttempt: its plan_digest; AbortAttempt carries none:
+        the digest of an earlier PrepareAttempt or StartAttempt of the attempt,
+        empty only when the agent never received one.
+        """
+        if command.payload == "prepare_attempt":
+            return command.digest
+        if command.payload == "start_attempt":
+            return str(command.document["plan_digest"])
+        record = self._book.get(attempt_id)
+        return "" if record is None or record.digest is None else record.digest
+
     def _attempt_request(
         self,
         command: CollectiveCommand,
@@ -618,11 +651,12 @@ class CollectiveHandler:
         status: collective_pb2.AttemptReportStatus.ValueType,
         *,
         reason_code: str = "",
-        plan_digest: str = "",
         failed_seq: int = 0,
         detail: str = "",
         smoke: collective_pb2.SmokeResult | None = None,
     ) -> collective_pb2.ReportAttemptRequest:
+        """The report answering ``command`` (its request_id) with the received plan digest."""
+        plan_digest = self._received_digest(command, attempt_id)
         request = collective_pb2.ReportAttemptRequest(
             node_id=self._node_id,
             boot_id=self._boot_id,
@@ -661,22 +695,46 @@ class CollectiveHandler:
         """A report from the trainer's watcher: never raises into it.
 
         It is queued now, behind any undelivered report of the same attempt,
-        and sent in order by a task (STARTED before COMPLETED or FAILED).
+        and sent in order by a task (STARTED before COMPLETED or FAILED) that
+        retries until it is delivered (_deliver_until_done).
         """
         request = self._attempt_request(command, run_id, attempt_id, status, **fields)
-        self._outbox(CollectiveRpc.REPORT_ATTEMPT, command.request_id).requests.append(request)
+        outbox = self._outbox(CollectiveRpc.REPORT_ATTEMPT, command.request_id)
+        outbox.requests.append(request)
+        self._watched[attempt_id] = outbox
         task = asyncio.create_task(
-            self._flush(command.request_id, False), name="sprut-attempt-report"
+            self._deliver_until_done(attempt_id, outbox), name="sprut-attempt-report"
         )
         self._background.add(task)
         task.add_done_callback(self._background.discard)
+
+    async def _deliver_until_done(self, attempt_id: str, outbox: _Outbox) -> None:
+        """Sends the watcher's reports until every one is delivered or the attempt is aborted.
+
+        The coordinator redelivers StartAttempt only until its first report
+        (STARTED) is recorded (docs/collectives.md 7.2), so an undelivered
+        COMPLETED or FAILED is never asked for again: it is retried here with
+        the S1 backoff (initial, doubled, capped) after each unreachable round
+        of the client's own retries (#8 CR-2). An AbortAttempt of the attempt
+        ends the retries (``ended``); the end of the registration cancels this
+        task (release).
+        """
+        backoff_ms = RETRY_BACKOFF_INITIAL_MS
+        try:
+            while not await self._flush(outbox, False):
+                await self._sleep(backoff_ms / 1000)
+                backoff_ms = min(backoff_ms * 2, RETRY_BACKOFF_MAX_MS)
+        finally:
+            if self._watched.get(attempt_id) is outbox and not outbox.requests:
+                del self._watched[attempt_id]
 
     async def _send(
         self, rpc: CollectiveRpc, request_id: str, request: Message, raises: bool
     ) -> None:
         """Queues ``request`` behind the undelivered reports of ``request_id`` and sends them."""
-        self._outbox(rpc, request_id).requests.append(request)
-        await self._flush(request_id, raises)
+        outbox = self._outbox(rpc, request_id)
+        outbox.requests.append(request)
+        await self._flush(outbox, raises)
 
     def undelivered(self, request_id: str) -> tuple[Message, ...]:
         """The reports of ``request_id`` not yet delivered, in the order they are sent."""
@@ -688,9 +746,15 @@ class CollectiveHandler:
         if outbox is None:
             outbox = self._pending[request_id] = _Outbox(rpc)
         self._pending.move_to_end(request_id)
+        retried = list(self._watched.values())
         while len(self._pending) > MAX_PENDING_REPORTS:
             # The oldest idle request_id goes first, one with nothing left to send before.
-            idle = [k for k, o in self._pending.items() if not o.lock.locked() and o is not outbox]
+            # A watcher's outbox is never evicted while its reports are being retried.
+            idle = [
+                k
+                for k, o in self._pending.items()
+                if not o.lock.locked() and o is not outbox and all(o is not r for r in retried)
+            ]
             victim = next((k for k in idle if not self._pending[k].requests), None)
             if victim is None and idle:
                 victim = idle[0]
@@ -700,28 +764,35 @@ class CollectiveHandler:
             del self._pending[victim]
         return outbox
 
-    async def _flush(self, request_id: str, raises: bool) -> None:
-        """Sends the queued reports of ``request_id`` one at a time; stops at an unreachable one.
+    async def _flush(self, outbox: _Outbox, raises: bool) -> bool:
+        """Sends the queued reports of ``outbox`` one at a time; stops at an unreachable one.
 
         A delivered or rejected report leaves the queue; an undelivered one stays
-        first, so the reports after it wait for the next flush (a redelivery or
-        the next report of the attempt).
+        first, so the reports after it wait for the next flush (a redelivery, the
+        next report of the attempt or the watcher's retry). True when nothing is
+        left to send (an ended outbox drops what is left).
         """
-        outbox = self._pending.get(request_id)
-        if outbox is None:
-            return
         async with outbox.lock:
-            while outbox.requests:
+            while outbox.requests and not outbox.ended:
+                request = outbox.requests[0]
+                request_id = str(getattr(request, "request_id", ""))
                 try:
-                    delivered = await self._deliver(
-                        outbox.rpc, request_id, outbox.requests[0], raises
-                    )
+                    delivered = await self._deliver(outbox.rpc, request_id, request, raises)
                 except RpcError:
                     outbox.requests.pop(0)
                     raise
                 if not delivered:
-                    return
+                    return False
                 outbox.requests.pop(0)
+            if outbox.ended and outbox.requests:
+                self._event(
+                    logging.INFO,
+                    "reports of an aborted attempt not sent",
+                    request_id=str(getattr(outbox.requests[0], "request_id", "")),
+                    reports=len(outbox.requests),
+                )
+                outbox.requests.clear()
+            return True
 
     async def _deliver(
         self, rpc: CollectiveRpc, request_id: str, request: Message, raises: bool
@@ -771,7 +842,7 @@ class CollectiveHandler:
         if outbox is None or not outbox.requests:
             return False
         if not outbox.lock.locked():  # else they are being sent right now
-            await self._flush(request_id, True)
+            await self._flush(outbox, True)
         return True
 
     # End --------------------------------------------------------------------------
@@ -789,6 +860,7 @@ class CollectiveHandler:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self._watched.clear()
 
     def _event(self, level: int, event: str, **fields: object) -> None:
         self._log.log(

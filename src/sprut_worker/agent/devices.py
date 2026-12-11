@@ -163,6 +163,15 @@ def task_device_refusal(
             assigned = assigned_cuda_id(capabilities.budget)
             if assigned and assigned != task.device_id:
                 return ReasonCode.DEVICE_UNAVAILABLE
+            # The task names one probed, usable CUDA device; an empty or unknown id is
+            # never measured on whatever device happens to be first.
+            usable = {
+                d.device_id
+                for d in capabilities.devices
+                if d.device_type == registry_pb2.DEVICE_TYPE_CUDA and d.available
+            }
+            if task.device_id not in usable:
+                return ReasonCode.DEVICE_UNAVAILABLE
         return None
     for exclusion in selection.excluded:
         if exclusion.device_type == kind and exclusion.reason_code == ReasonCode.MEMORY_BUDGET:

@@ -196,6 +196,26 @@ class LedgerError(Exception):
     """The durable command memory cannot be read or written; no command may start."""
 
 
+def state_dir_problem(path: Path) -> str | None:
+    """Why ``path`` cannot hold the ledger, or None (#4 SEC-3).
+
+    A directory (not a symlink) owned by the agent's uid that no group or
+    other user can write: nobody else can replace the ledger and replay or
+    hide a command.
+    """
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return f"the state directory {path} does not exist"
+    if not stat.S_ISDIR(info.st_mode):
+        return f"the state directory {path} is not a directory"
+    if info.st_uid != os.geteuid():
+        return f"the state directory {path} is not owned by the agent's user"
+    if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return f"the state directory {path} is writable by group or others"
+    return None
+
+
 class CommandLedger:
     """request_id -> Command.digest of the commands delivered in this boot, kept on disk.
 

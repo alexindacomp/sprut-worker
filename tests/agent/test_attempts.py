@@ -17,13 +17,18 @@ from typing import Any
 
 import pytest
 
+from sprut_worker.agent import attempts
 from sprut_worker.agent.attempts import (
+    TRAINER_STARTUP_GRACE_MS,
     AgentView,
+    AttemptBook,
     AttemptEnd,
     AttemptRun,
     EndStatus,
+    SubprocessLauncher,
     SubprocessTrainer,
     agent_plan_violation,
+    cgroup_oom_kills,
 )
 from sprut_worker.agent.collective_contract import canonical_prefix
 from sprut_worker.benchmark.protocol import ProtocolError
@@ -41,7 +46,9 @@ from sprut_worker.trainer.protocol import (
     parse_plan,
     progress,
 )
+from tests.agent.collective_rig import FakeTrainer
 from tests.agent.manual_clock import ManualClock, settle
+from tests.agent.test_supervisor import no_live_children
 from tests.trainer.launcher import plan_json
 
 TIMEOUTS = {
@@ -53,58 +60,27 @@ TIMEOUTS = {
 GRACE_S = 5.0
 PLAN = parse_plan(plan_json(3, 29500, timeouts=TIMEOUTS))
 STALL_S = 3.0 + GRACE_S
-JOIN_S = 1.0 + 2.0 + GRACE_S
-
-
-class FakeTrainer:
-    """Events from a queue; SIGKILL always ends it, SIGTERM only when ``obeys_term``."""
-
-    def __init__(self, clock: ManualClock, obeys_term: bool = True) -> None:
-        self.clock = clock
-        self.obeys_term = obeys_term
-        self.queue: asyncio.Queue[Event | Exception | None] = asyncio.Queue()
-        self.signals: list[tuple[signal.Signals, float]] = []
-        self.exit_code: asyncio.Future[int] = asyncio.get_running_loop().create_future()
-
-    @property
-    def pid(self) -> int:
-        return 4242
-
-    @property
-    def returncode(self) -> int | None:
-        return self.exit_code.result() if self.exit_code.done() else None
-
-    async def read_event(self) -> Event | None:
-        item = await self.queue.get()
-        if isinstance(item, Exception):
-            raise item
-        return item
-
-    def signal_group(self, signum: signal.Signals) -> None:
-        self.signals.append((signum, self.clock.now))
-        if signum == signal.SIGKILL or self.obeys_term:
-            self.exit(-int(signum))
-
-    def exit(self, code: int) -> None:
-        if not self.exit_code.done():
-            self.exit_code.set_result(code)
-            self.queue.put_nowait(None)
-
-    async def wait(self) -> int:
-        return await asyncio.shield(self.exit_code)
-
-    def stderr_tail(self) -> bytes:
-        return b""
-
-    def send(self, *events: Event | Exception | None) -> None:
-        for event in events:
-            self.queue.put_nowait(event)
+# The join backstop starts at the launch: the startup grace covers the interpreter and torch.
+JOIN_S = TRAINER_STARTUP_GRACE_MS / 1000 + 1.0 + 2.0 + GRACE_S
 
 
 class Watch:
-    def __init__(self, clock: ManualClock, trainer: FakeTrainer, plan: TrainerPlan = PLAN) -> None:
+    def __init__(
+        self,
+        clock: ManualClock,
+        trainer: FakeTrainer,
+        plan: TrainerPlan = PLAN,
+        oom: tuple[int | None, ...] = (0,),
+    ) -> None:
         self.started = 0
         self.ends: list[AttemptEnd] = []
+        # The cgroup's oom_kill counter: one value per read (at start, at the exit);
+        # the last one repeats.
+        readings = list(oom)
+
+        def oom_kills() -> int | None:
+            return readings.pop(0) if len(readings) > 1 else readings[0]
+
         self.run = AttemptRun(
             trainer,
             plan,
@@ -112,17 +88,22 @@ class Watch:
             clock.sleep,
             on_started=self._started,
             on_end=self.ends.append,
+            oom_kills=oom_kills,
         )
 
     def _started(self) -> None:
         self.started += 1
 
 
-def _watch(script: Callable[[ManualClock, FakeTrainer, Watch], Any], **trainer: Any) -> Watch:
+def _watch(
+    script: Callable[[ManualClock, FakeTrainer, Watch], Any],
+    oom: tuple[int | None, ...] = (0,),
+    **trainer: Any,
+) -> Watch:
     async def main() -> Watch:
         clock = ManualClock()
         fake = FakeTrainer(clock, **trainer)
-        watch = Watch(clock, fake)
+        watch = Watch(clock, fake, oom=oom)
         watch.run.start()
         await settle()
         await script(clock, fake, watch)
@@ -236,17 +217,25 @@ def test_no_join_within_store_and_group_init_is_a_rendezvous_timeout() -> None:
 
 
 @pytest.mark.parametrize(
-    ("code", "reason"),
-    [(1, "TRAINER_FAILED"), (-int(signal.SIGSEGV), "TRAINER_FAILED"), (-9, "MEMORY_BUDGET")],
+    ("code", "oom", "reason"),
+    [
+        pytest.param(1, (0, 1), "TRAINER_FAILED", id="exit-1"),
+        pytest.param(-int(signal.SIGSEGV), (0, 1), "TRAINER_FAILED", id="sigsegv"),
+        pytest.param(-9, (3, 4), "MEMORY_BUDGET", id="sigkill-oom-kill-counted"),
+        pytest.param(-9, (3, 3), "TRAINER_FAILED", id="sigkill-without-oom-kill"),
+        pytest.param(-9, (None,), "TRAINER_FAILED", id="sigkill-no-memory-events"),
+    ],
 )
-def test_an_end_without_a_final_line(code: int, reason: str) -> None:
+def test_an_end_without_a_final_line(code: int, oom: tuple[int | None, ...], reason: str) -> None:
+    # A SIGKILL the agent did not send is MEMORY_BUDGET only with the cgroup's oom_kill
+    # counter raised since the launch (#8 CR-3); any other end is TRAINER_FAILED.
     async def script(clock: ManualClock, fake: FakeTrainer, watch: Watch) -> None:
         fake.send(joined(), progress(40))
         await settle()
         fake.exit(code)
         await settle()
 
-    watch = _watch(script)
+    watch = _watch(script, oom=oom)
 
     assert (watch.ends[0].reason_code, watch.ends[0].failed_seq) == (reason, 41)
     assert watch.run.signals == []  # it was already gone
@@ -280,6 +269,48 @@ def test_abort_kills_the_group_and_reports_nothing() -> None:
 
     assert watch.ends == []
     assert [s for s, _ in watch.run.signals] == [signal.SIGTERM, signal.SIGKILL]
+
+
+def test_a_cancelled_abort_still_kills_and_a_later_abort_waits_for_the_trainer() -> None:
+    # #8 CR-4: the SIGTERM wait of the kill is not cancellable; SIGKILL follows at half of
+    # watchdog_kill_ms even when the first abort() was cancelled, and abort() returns only
+    # when the trainer is gone.
+    async def script(clock: ManualClock, fake: FakeTrainer, watch: Watch) -> None:
+        fake.send(joined())
+        await settle()
+        first = asyncio.create_task(watch.run.abort())
+        await settle()
+        first.cancel()
+        await settle()
+        assert [s for s, _ in watch.run.signals] == [signal.SIGTERM]
+        second = asyncio.create_task(watch.run.abort())
+        await settle()
+        assert not second.done()  # the trainer still runs: no early return
+        await clock.advance(2.0)  # half of watchdog_kill_ms
+        await second
+        with contextlib.suppress(asyncio.CancelledError):
+            await first
+        assert fake.returncode == -signal.SIGKILL
+
+    watch = _watch(script, obeys_term=False)
+
+    assert [s for s, _ in watch.run.signals] == [signal.SIGTERM, signal.SIGKILL]
+    assert watch.ends == []
+
+
+def test_oom_kills_are_read_from_the_cgroup_v2_memory_events(tmp_path: Any) -> None:
+    proc = tmp_path / "proc"
+    (proc / "self").mkdir(parents=True)
+    (proc / "self" / "cgroup").write_text("0::/docker/abc\n", encoding="ascii")
+    events = tmp_path / "cgroup" / "docker" / "abc"
+    events.mkdir(parents=True)
+    (events / "memory.events").write_text(
+        "low 0\nhigh 0\nmax 2\noom 1\noom_kill 1\noom_group_kill 0\n", encoding="ascii"
+    )
+
+    assert cgroup_oom_kills(proc, tmp_path / "cgroup") == 1
+    (proc / "self" / "cgroup").write_text("12:memory:/docker/abc\n", encoding="ascii")
+    assert cgroup_oom_kills(proc, tmp_path / "cgroup") is None  # cgroup v1
 
 
 def test_plan_rules_report_the_first_failure_in_registry_order() -> None:
@@ -429,3 +460,68 @@ def test_watchdog_ends_a_trainer_whose_unread_stdout_paused_its_reader() -> None
     assert run.process.returncode == -signal.SIGKILL
     with pytest.raises(ProcessLookupError):
         os.killpg(pid, 0)  # nothing of the group is left
+
+
+# --- rank 0's rendezvous, the book (#8 SEC-3, SEC-5) ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("rank", "tcpstore", "violation"),
+    [
+        pytest.param(0, ("10.0.0.1", 29500), None, id="rank-0-own-endpoint"),
+        pytest.param(0, ("10.0.0.2", 29500), "rendezvous_not_allowed", id="rank-0-other-ip"),
+        pytest.param(0, ("10.0.0.1", 29501), "rendezvous_not_allowed", id="rank-0-other-port"),
+        pytest.param(1, ("10.0.0.2", 29500), None, id="rank-1-not-checked"),
+    ],
+)
+def test_rank_0_rendezvous_is_its_own_tcpstore_endpoint(
+    rank: int, tcpstore: tuple[str, int], violation: str | None
+) -> None:
+    plan = plan_json(2, 29500)
+    plan["rendezvous_ip"] = "10.0.0.1"
+    member = next(m for m in plan["members"] if m["rank"] == rank)
+    prefix = canonical_prefix("10.0.0.0/8")
+    assert prefix is not None
+    view = AgentView(member["node_id"], member["network_plan_hash"], (prefix,), (), tcpstore)
+
+    found = agent_plan_violation(plan, view)
+
+    assert (None if found is None else found.violation) == violation
+
+
+def test_an_ended_attempt_keeps_no_plan() -> None:
+    book = AttemptBook()
+    plan = {"attempt_id": "a"}
+    book.prepare("a", "d" * 64, lambda: None, plan=plan)
+    assert book.get("a").plan == plan  # type: ignore[union-attr]
+    book.start("a")
+    book.failure("a")
+
+    record = book.get("a")
+
+    assert record is not None
+    assert (record.digest, record.plan) == ("d" * 64, None)
+
+
+class _HugeSpec:
+    def to_bytes(self) -> bytes:
+        return b"x" * (4 << 20)  # far beyond a pipe buffer
+
+
+def test_a_trainer_that_does_not_read_its_spec_is_killed_and_reaped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        attempts, "trainer_argv", lambda: [sys.executable, "-c", "import time; time.sleep(60)"]
+    )
+    monkeypatch.setattr(attempts, "SPEC_WRITE_TIMEOUT_S", 0.3)
+
+    async def main() -> None:
+        await SubprocessLauncher().launch(_HugeSpec(), {"PATH": os.environ.get("PATH", "")})  # type: ignore[arg-type]
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        asyncio.run(main())
+
+    assert time.monotonic() - started < 10
+    assert no_live_children()

@@ -32,11 +32,13 @@ from sprut_worker.benchmark.protocol import ProtocolError
 from sprut_worker.trainer.contract import ReasonCode
 from sprut_worker.trainer.host import die_with_parent
 from sprut_worker.trainer.protocol import (
+    AGENT_PID_ENV,
     EXIT_FAILED,
     EXIT_OK,
     EXIT_USAGE,
     MAX_SPEC_BYTES,
     PROGRESS_INTERVAL_S,
+    TEST_FAULTS_ENV,
     Event,
     TrainerPlan,
     TrainerSpec,
@@ -161,10 +163,16 @@ def _env_conflicts(env: Mapping[str, str], spec: TrainerSpec, plan: TrainerPlan)
     return ""
 
 
+def _agent_pid(env: Mapping[str, str]) -> int | None:
+    text = env.get(AGENT_PID_ENV, "")
+    return int(text) if text.isdigit() and 0 < int(text) < 2**31 else None
+
+
 def run(stdin: BinaryIO, out_fd: int, stderr: TextIO, env: Mapping[str, str]) -> int:
-    parent = os.getppid()
     try:
-        spec, plan = TrainerSpec.from_bytes(stdin.read(MAX_SPEC_BYTES + 1))
+        spec, plan = TrainerSpec.from_bytes(
+            stdin.read(MAX_SPEC_BYTES + 1), faults_allowed=env.get(TEST_FAULTS_ENV) == "1"
+        )
     except ProtocolError as exc:
         stderr.write(f"malformed spec: {exc}\n")
         return EXIT_USAGE
@@ -173,7 +181,8 @@ def run(stdin: BinaryIO, out_fd: int, stderr: TextIO, env: Mapping[str, str]) ->
         stderr.write(f"malformed spec: {conflict}\n")
         return EXIT_USAGE
     events = EventWriter(out_fd)
-    if not die_with_parent(parent):
+    agent_pid = _agent_pid(env)
+    if agent_pid is None or not die_with_parent(agent_pid):
         events.write_final(failed(ReasonCode.TRAINER_FAILED, 0, "parent-death signal not set"))
         return EXIT_FAILED
     # torch is imported only now: a malformed spec fails fast and cheaply.

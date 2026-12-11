@@ -63,6 +63,8 @@ def test_the_deepest_message_within_the_size_bound_fits_it() -> None:
         pytest.param(b"\xff\xfe{}", id="not-utf8"),
         pytest.param(b'["trainer_hello"]', id="not-an-object"),
         pytest.param(b'{"kind": 1}', id="non-string-value"),
+        pytest.param(b'{"kind": "a", "kind": "b"}', id="duplicate-member"),
+        pytest.param(b'{"kind": NaN}', id="nan"),
         pytest.param(
             json.dumps({**_hello(), "pad": "x" * MAX_HELLO_BYTES}).encode(), id="oversize"
         ),

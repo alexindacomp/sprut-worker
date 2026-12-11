@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
+import logging
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -13,8 +15,9 @@ import pytest
 
 from sprut.v1 import registry_pb2, registry_pb2_grpc
 from sprut_worker import cli
+from sprut_worker.agent import app
 from sprut_worker.agent.agent import CheckResult
-from sprut_worker.agent.app import capabilities_for, run_agent
+from sprut_worker.agent.app import TEST_MODE_ENV, capabilities_for, run_agent
 from sprut_worker.agent.commands import VerifiedProfileTask, profile_task_digest
 from sprut_worker.agent.config import ConfigError, load_config, parse_config
 from sprut_worker.agent.contract import AgentCheck
@@ -31,6 +34,7 @@ from sprut_worker.benchmark.protocol import (
 from tests.agent.pki import NODE_ID, SERVER_NAME, TestCa
 from tests.agent.profiles import fixture_task
 from tests.agent.test_rpc import Servicer
+from tests.logging_state import preserved_logger
 
 BOOT_ID = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
 PROBE = ProbeResult(
@@ -128,8 +132,35 @@ def test_agent_command_requires_config() -> None:
     assert exc.value.code == 2
 
 
-def test_agent_command_with_missing_config_exits_1(tmp_path: Path) -> None:
+def _json_lines(stderr: str) -> list[dict[str, Any]]:
+    """stderr as the host reads it: one JSON object per line."""
+    return [json.loads(line) for line in stderr.splitlines()]
+
+
+def test_agent_command_with_missing_config_exits_1(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     assert cli.main(["agent", "--config", str(tmp_path / "missing.json")]) == 1
+
+    (line,) = _json_lines(capsys.readouterr().err)
+    assert (line["level"], line["event"]) == ("error", "agent cannot start")
+    assert "missing.json" in line["error"]
+
+
+def test_the_cli_logging_setup_is_undone_for_later_tests(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # #4 QA: cli.main(["agent", ...]) sets propagate=False on the sprut_worker logger; the
+    # suite restores it (tests/conftest.py), so caplog sees the agent's events afterwards.
+    with preserved_logger() as logger:
+        assert cli.main(["agent", "--config", str(tmp_path / "missing.json")]) == 1
+        assert logger.propagate is False
+
+    with caplog.at_level(logging.INFO, logger="sprut_worker.agent"):
+        logging.getLogger("sprut_worker.agent").info("an agent event")
+
+    assert logging.getLogger("sprut_worker").propagate is True
+    assert caplog.messages == ["an agent event"]
 
 
 def _write_pki(tmp: Path, ca: TestCa, node_id: str = NODE_ID) -> None:
@@ -274,7 +305,10 @@ class RecordingServicer(Servicer):
         return await super().ReportProfile(request, context)
 
 
-def test_a_profile_task_runs_the_fake_benchmark_of_test_mode(tmp_path: Path) -> None:
+def test_a_profile_task_runs_the_fake_benchmark_of_test_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(TEST_MODE_ENV, "1")
     ca = TestCa()
     _write_pki(tmp_path, ca)
     server_issued = ca.server()
@@ -349,3 +383,132 @@ def test_a_profile_task_runs_the_fake_benchmark_of_test_mode(tmp_path: Path) -> 
     )
     assert profile.benchmark_config_hash == command.digest
     assert profile.series[0].median_us == 700
+
+
+# --- start-up checks (#4 CR-3, CR-5, CR-6, SEC-3, SEC-4) -----------------------------------------
+
+
+def _run_until_config_error(config: Any) -> ConfigError:
+    with pytest.raises(ConfigError) as error:
+        asyncio.run(
+            run_agent(
+                config,
+                preflight=NoPreflight(),
+                handler=NoProfiles(),
+                probe=PROBE,
+                boot_id=BOOT_ID,
+                stop=asyncio.Event(),
+            )
+        )
+    return error.value
+
+
+def test_test_mode_without_the_harness_switch_refuses_to_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A production configuration with test_mode would replace every measurement: refused.
+    monkeypatch.delenv(TEST_MODE_ENV, raising=False)
+    _write_pki(tmp_path, TestCa())
+    document = _document(tmp_path)
+    document["test_mode"] = {"fake_benchmark": {"behaviour": "ok", "compute_us": 700}}
+
+    error = _run_until_config_error(parse_config(document))
+
+    assert TEST_MODE_ENV in str(error)
+
+
+def _symlinked(state: Path) -> None:
+    state.rmdir()
+    state.symlink_to(state.parent / "elsewhere")
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        pytest.param(lambda state: state.chmod(0o777), id="world-writable"),
+        pytest.param(lambda state: state.chmod(0o770), id="group-writable"),
+        pytest.param(lambda state: state.rmdir(), id="missing"),
+        pytest.param(_symlinked, id="symlink"),
+    ],
+)
+def test_an_unsafe_state_directory_refuses_to_start(tmp_path: Path, spoil: Any) -> None:
+    _write_pki(tmp_path, TestCa())
+    (tmp_path / "elsewhere").mkdir(mode=0o700)
+    spoil(tmp_path / "state")
+
+    error = _run_until_config_error(parse_config(_document(tmp_path)))
+
+    assert "state directory" in str(error)
+
+
+@pytest.mark.parametrize(
+    "bundle",
+    [
+        pytest.param(b"", id="empty"),
+        pytest.param(b"not a certificate", id="garbage"),
+        pytest.param(
+            b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", id="broken-pem"
+        ),
+    ],
+)
+def test_an_unusable_ca_bundle_refuses_to_start(tmp_path: Path, bundle: bytes) -> None:
+    _write_pki(tmp_path, TestCa())
+    (tmp_path / "ca.pem").write_bytes(bundle)
+
+    error = _run_until_config_error(parse_config(_document(tmp_path)))
+
+    assert "CA bundle" in str(error)
+
+
+class HangingChildren:
+    """A supervisor whose worker probe never ends."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+
+    async def run(self, argv: Any, **kwargs: Any) -> Any:
+        self.started.set()
+        await asyncio.Event().wait()
+
+
+def test_a_stop_during_the_worker_probe_ends_without_registering(tmp_path: Path) -> None:
+    _write_pki(tmp_path, TestCa())
+    config = parse_config(_document(tmp_path))
+
+    async def main() -> Any:
+        stop = asyncio.Event()
+        children = HangingChildren()
+        agent = asyncio.create_task(
+            run_agent(
+                config,
+                preflight=NoPreflight(),
+                handler=NoProfiles(),
+                supervisor=children,
+                boot_id=BOOT_ID,
+                stop=stop,
+            )
+        )
+        await asyncio.wait_for(children.started.wait(), 10)
+        stop.set()
+        return await asyncio.wait_for(agent, 10)
+
+    outcome = asyncio.run(main())
+
+    assert outcome.state == ""  # never registered
+    assert list((tmp_path / "state").iterdir()) == []
+
+
+def test_an_unexpected_start_up_failure_exits_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def broken(path: Path) -> Any:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(app, "load_config", broken)
+
+    assert app.main(tmp_path / "agent.json") == 1
+
+    # #4 CR-6: the host parses stderr as JSON lines; the failure is one of them.
+    (line,) = _json_lines(capsys.readouterr().err)
+    assert (line["level"], line["event"]) == ("error", "agent cannot start")
+    assert line["error"] == "internal error: RuntimeError"

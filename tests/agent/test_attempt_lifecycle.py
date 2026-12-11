@@ -9,7 +9,6 @@ a later NetworkProbe and on any attempt command (here).
 
 from __future__ import annotations
 
-import asyncio
 import signal
 from collections.abc import Callable
 from pathlib import Path
@@ -19,30 +18,24 @@ import pytest
 
 from sprut.v1 import collective_pb2
 from sprut_worker.agent.canonical_json import object_hash
-from sprut_worker.agent.collectives import CollectiveHandler
-from sprut_worker.agent.commands import CommandGate, CommandLedger
-from sprut_worker.agent.network import Prober, ProbeResponders
 from sprut_worker.trainer.collective import store_prefix
 from sprut_worker.trainer.contract import ReasonCode
 from sprut_worker.trainer.protocol import completed, failed, joined, progress
-from tests.agent.manual_clock import ManualClock, settle
-from tests.agent.test_attempts import _smoke as passing_smoke
-from tests.agent.test_collectives import (
+from tests.agent.collective_rig import (
     ATTEMPT,
-    BOOT,
     ME,
     PEER,
-    FakeLauncher,
-    FakeService,
-    FixedPlan,
     Rig,
-    _probe,
     abort,
     attempt_plan,
     command,
+    passing_smoke,
     prepare,
+    probe_document,
+    run_rig,
     start,
 )
+from tests.agent.manual_clock import settle
 from tests.agent.test_network import ScriptedDial
 
 RETRY = "a1000000-0000-4000-8000-000000000002"
@@ -50,36 +43,8 @@ ROUND_2 = "c0000000-0000-4000-8000-000000000002"
 
 
 def run_handler(tmp_path: Path, script: Callable[[Rig], Any]) -> Rig:
-    """As test_collectives.run_rig, with a prober whose every try is answered at once."""
-
-    async def main() -> Rig:
-        clock = ManualClock()
-        service = FakeService()
-        launcher = FakeLauncher(clock)
-        handler = CollectiveHandler(
-            service=service,
-            node_id=ME,
-            boot_id=BOOT,
-            plan_source=FixedPlan(),
-            responders=ProbeResponders(ME, monotonic=clock.monotonic, sleep=clock.sleep),
-            prober=Prober(
-                monotonic=clock.monotonic, sleep=clock.sleep, dial=ScriptedDial(clock, ["ok"])
-            ),
-            launcher=launcher,
-            trainer_env={"PATH": "/usr/bin"},
-            monotonic=clock.monotonic,
-            sleep=clock.sleep,
-        )
-        ledger = CommandLedger(tmp_path / "commands.json", BOOT)
-        ledger.load()
-        rig = Rig(clock, service, launcher, handler, CommandGate(ledger, ME, BOOT))
-        await handler.report_plan(force=True)
-        await asyncio.wait_for(script(rig), 10)
-        await settle()
-        await handler.release()
-        return rig
-
-    return asyncio.run(main())
+    """The shared rig with a prober whose every try is answered at once."""
+    return run_rig(tmp_path, script, dial=lambda clock: ScriptedDial(clock, ["ok"]))
 
 
 def _retry_digest() -> str:
@@ -148,10 +113,10 @@ def test_abort_before_the_trainer_joined_reports_only_aborted(tmp_path: Path) ->
 
 
 def _probe_round(round_id: str, probe_timeout_ms: int = 2000) -> dict[str, Any]:
-    return {**_probe([ME, PEER], probe_timeout_ms=probe_timeout_ms), "round_id": round_id}
+    return {**probe_document([ME, PEER], probe_timeout_ms=probe_timeout_ms), "round_id": round_id}
 
 
-_ROUND_1 = _probe([ME, PEER])["round_id"]
+_ROUND_1 = probe_document([ME, PEER])["round_id"]
 CLOSERS: dict[str, Callable[[], Any]] = {
     "prepare": lambda: prepare(),
     "start-of-an-unknown-attempt": lambda: start("start-x", RETRY),
@@ -172,10 +137,10 @@ def test_responders_end_on_any_attempt_command_or_a_later_probe(
     windows: list[Any] = []
 
     async def script(rig: Rig) -> None:
-        assert await rig.deliver(command("probe-1", "network_probe", _probe([ME, PEER])))
-        windows.append(rig.handler._responders.window)
+        assert await rig.deliver(command("probe-1", "network_probe", probe_document([ME, PEER])))
+        windows.append(rig.responders.window)
         await rig.deliver(CLOSERS[closer]())
-        windows.append(rig.handler._responders.window)
+        windows.append(rig.responders.window)
 
     run_handler(tmp_path, script)
 
@@ -189,9 +154,9 @@ def test_a_later_valid_probe_replaces_the_earlier_round(tmp_path: Path) -> None:
     windows: list[Any] = []
 
     async def script(rig: Rig) -> None:
-        await rig.deliver(command("probe-1", "network_probe", _probe([ME, PEER])))
+        await rig.deliver(command("probe-1", "network_probe", probe_document([ME, PEER])))
         await rig.deliver(command("probe-2", "network_probe", _probe_round(ROUND_2)))
-        windows.append(rig.handler._responders.window)
+        windows.append(rig.responders.window)
 
     rig = run_handler(tmp_path, script)
 

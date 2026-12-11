@@ -7,14 +7,16 @@ deadlines and grace periods are short so the file runs in a few seconds.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import signal
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -77,10 +79,13 @@ def live_children() -> list[int]:
     return pids
 
 
-def no_live_children(wait_s: float = 2.0) -> bool:
-    """No live child within ``wait_s`` (a killed process needs a moment to become a zombie)."""
+def no_live_children(wait_s: float = 2.0, ignore: Collection[int] = ()) -> bool:
+    """No live child within ``wait_s`` (a killed process needs a moment to become a zombie).
+
+    ``ignore``: children that were already running before the test (not its own).
+    """
     deadline = time.monotonic() + wait_s
-    while live_children():
+    while [pid for pid in live_children() if pid not in ignore]:
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.01)
@@ -162,7 +167,13 @@ def _run_isolated(
     deadline_s: float = 5.0,
     output_limit: int = 1 << 20,
     bound_s: float = 30.0,
+    pid_file: Path | None = None,
 ) -> ChildResult:
+    """Supervisor.run in its own interpreter, bounded by ``bound_s``.
+
+    ``pid_file``: where the supervised child writes its pid; on the timeout path that
+    child is killed too (it runs in its own session, outside the runner's group).
+    """
     request = {
         "code": code,
         "stdin": stdin.decode("latin-1"),
@@ -185,6 +196,7 @@ def _run_isolated(
     except subprocess.TimeoutExpired:
         os.killpg(runner.pid, signal.SIGKILL)
         runner.communicate()
+        _kill_child(pid_file)
         pytest.fail(f"QA-1: Supervisor.run did not return within {bound_s} s")
     assert runner.returncode == 0, err.decode("utf-8", "replace")[-2000:]
     doc = json.loads(out)
@@ -194,6 +206,25 @@ def _run_isolated(
         doc["stdout"].encode("latin-1"),
         doc["stderr_tail"].encode("latin-1"),
     )
+
+
+def _child_pid(pid_file: Path | None) -> int | None:
+    """The pid the supervised child wrote, or None when it never wrote one."""
+    if pid_file is None:
+        return None
+    try:
+        text = pid_file.read_text(encoding="ascii")
+    except FileNotFoundError:
+        return None
+    return int(text) if text.isdigit() else None
+
+
+def _kill_child(pid_file: Path | None) -> None:
+    """SIGKILL to the supervised child's group (it leads its own session), if it started."""
+    pid = _child_pid(pid_file)
+    if pid is not None and not gone(pid):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pid, signal.SIGKILL)
 
 
 def test_output_above_its_limit_ends_the_child() -> None:
@@ -216,21 +247,26 @@ def test_output_above_its_limit_ends_the_child_while_its_stdout_reader_is_paused
     code = (
         f"import os, sys, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
         "sys.stdout.write('x' * 196000); sys.stdout.flush(); "
-        "sys.stdin.buffer.read(); time.sleep(60)"
+        "sys.stdin.buffer.read(); time.sleep(15)"
     )
-    try:
-        result = _run_isolated(
-            code, stdin=b"y" * 200_000, deadline_s=8.0, output_limit=1000, bound_s=10.0
-        )
-    finally:
-        # Whatever the supervisor did, its child got SIGKILL and is gone.
-        assert gone(int(pid_file.read_text(encoding="ascii")))
+    result = _run_isolated(
+        code,
+        stdin=b"y" * 200_000,
+        deadline_s=8.0,
+        output_limit=1000,
+        bound_s=10.0,
+        pid_file=pid_file,
+    )
 
     assert (result.end, result.returncode, result.stdout) == (
         ChildEnd.OVERSIZE,
         -signal.SIGKILL,
         b"",
     )
+    # The supervisor's SIGKILL reached the child itself (not only the runner).
+    pid = _child_pid(pid_file)
+    assert pid is not None, "the child never wrote its pid"
+    assert gone(pid)
 
 
 def test_a_child_that_does_not_read_its_stdin_is_judged_by_its_result() -> None:
@@ -317,3 +353,24 @@ def test_the_benchmark_child_leaves_no_grandchild() -> None:
     while not gone(grandchild) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert gone(grandchild)
+
+
+def test_a_cancelled_run_leaves_no_reader_task_behind() -> None:
+    async def scenario() -> list[asyncio.Task[Any]]:
+        task = asyncio.create_task(
+            Supervisor(kill_grace_s=GRACE_S).run(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                stdin=b"",
+                env=ENV,
+                deadline_s=30,
+                output_limit=10,
+            )
+        )
+        await asyncio.sleep(0.5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+
+    assert asyncio.run(scenario()) == []
+    assert no_live_children()

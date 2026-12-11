@@ -47,6 +47,7 @@ CGO_ENABLED=0 GOFLAGS="-mod=readonly -buildvcs=false" \
 image="sprut-worker-dev:local"
 docker build --quiet --target dev -t "$image" "$root" >/dev/null
 docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 \
   -e SPRUT_COORDINATOR_BIN=/coordinator/sprut-coordinator \
   -v "$work:/coordinator:ro" -v "$root:/src" -w /src "$image" \
   pytest -m integration -rs "$@"

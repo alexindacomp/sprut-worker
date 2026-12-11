@@ -34,7 +34,7 @@ import ipaddress
 import logging
 import socket
 import struct
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Protocol
@@ -61,6 +61,10 @@ from sprut_worker.agent.collective_contract import (
     canonical_ip,
     canonical_prefix,
     inside,
+    ip_text,
+    prefix_text,
+    private_network,
+    unmapped,
 )
 from sprut_worker.agent.json_form import message_document
 from sprut_worker.agent.preflight import SocketRoutes
@@ -95,6 +99,10 @@ class OwnPlan:
     listen: tuple[tuple[str, int], ...]
     tcpstore_bind_ip: str
     gloo_interface: str
+    # (advertised ip, port) of the own tcpstore endpoint: rank 0's rendezvous.
+    tcpstore: tuple[str, int] | None = None
+    # The bind address of the own gloo endpoint (the trainer checks Gloo's listeners).
+    gloo_bind_ip: str = ""
 
     @classmethod
     def from_document(cls, plan: Mapping[str, Any], plan_hash: str = "") -> OwnPlan:
@@ -107,6 +115,7 @@ class OwnPlan:
             if p in endpoints
         )
         tcpstore = endpoints.get("tcpstore")
+        gloo = endpoints.get("gloo")
         return cls(
             node_id=str(plan["node_id"]),
             plan_hash=plan_hash or object_hash(dict(plan), NETWORK_PLAN_KIND),
@@ -114,6 +123,10 @@ class OwnPlan:
             listen=listen,
             tcpstore_bind_ip="" if tcpstore is None else str(tcpstore["bind"]["ip"]),
             gloo_interface=str(plan["gloo_interface"]),
+            tcpstore=None
+            if tcpstore is None
+            else (str(tcpstore["advertised"]["ip"]), int(tcpstore["port"])),
+            gloo_bind_ip="" if gloo is None else str(gloo["bind"]["ip"]),
         )
 
     @classmethod
@@ -217,10 +230,22 @@ type ConnectionHandler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], 
 type Listen = Callable[[str, int, ConnectionHandler], Awaitable[Listener]]
 
 
-async def listen_tcp(ip: str, port: int, handler: ConnectionHandler) -> Listener:
-    """A TCP listener bound exactly to ``ip``:``port`` (never a wildcard)."""
-    if canonical_ip(ip) is None or ipaddress.ip_address(ip).is_unspecified:
-        raise OSError(errno.EADDRNOTAVAIL, f"{ip!r} is not an exact address")
+async def listen_tcp(
+    ip: str,
+    port: int,
+    handler: ConnectionHandler,
+    *,
+    address_classes: Collection[str] = (PRIVATE_CLASS,),
+) -> Listener:
+    """A TCP listener bound exactly to ``ip``:``port``: a canonical private address only.
+
+    Never a wildcard, loopback or public address (#8 SEC-3); the responders
+    also require it inside the own allowed prefixes (ProbeResponders.open).
+    ``address_classes`` widens the classes for tests on a loopback-only host.
+    """
+    address = canonical_ip(ip)
+    if address is None or address_class(address) not in address_classes:
+        raise OSError(errno.EADDRNOTAVAIL, f"{ip!r} is not an exact private address")
     return await asyncio.start_server(
         handler, host=ip, port=port, limit=MAX_PROBE_LINE_BYTES, backlog=MAX_RESPONDER_CONNECTIONS
     )
@@ -282,6 +307,14 @@ class ProbeResponders:
         self.window = ResponderWindow(round_id, now_ms + listen_ms, own.listen)
         self._allowed = own.allowed_prefixes
         for ip, port in own.listen:
+            address = canonical_ip(ip)
+            if address is None or not inside(address, self._allowed):
+                # Never listen outside the own peer network (#8 SEC-3).
+                self._log.warning(
+                    "probe responder outside the allowed prefixes",
+                    extra={"fields": {"round_id": round_id, "ip": ip, "port": port}},
+                )
+                continue
             try:
                 self._listeners.append(await self._listen(ip, port, self._serve))
             except OSError as exc:
@@ -323,8 +356,7 @@ class ProbeResponders:
         self.connections += 1
         self._writers.add(writer)
         try:
-            peer = writer.get_extra_info("peername")
-            source = canonical_ip(str(peer[0])) if isinstance(peer, tuple) and peer else None
+            source = _peer_address(writer.get_extra_info("peername"))
             if source is None or not inside(source, self._allowed):
                 return
             try:
@@ -341,6 +373,16 @@ class ProbeResponders:
             self.connections -= 1
             self._writers.discard(writer)
             await _close_writer(writer)
+
+
+def _peer_address(peer: object) -> IpAddress | None:
+    """The peer's address as the agent compares it (IPv4-mapped in its IPv4 form), or None."""
+    if not isinstance(peer, tuple) or not peer or not isinstance(peer[0], str) or "%" in peer[0]:
+        return None
+    try:
+        return unmapped(ipaddress.ip_address(peer[0]))
+    except ValueError:
+        return None
 
 
 # --- prober --------------------------------------------------------------------------------
@@ -602,15 +644,21 @@ def _hex_ip6(text: str) -> ipaddress.IPv6Address:
 
 
 def control_endpoint(address: str) -> tuple[str, int] | None:
-    """The coordinator address the agent dials as (canonical ip, port); resolves a name."""
+    """The coordinator address the agent dials as (canonical ip, port); resolves a name.
+
+    An IPv4-mapped address (a literal, or a dual-stack resolver answer) is
+    advertised in its IPv4 form, never as ``::ffff:a.b.c.d`` (0.10.1).
+    """
     host, sep, port_text = address.rpartition(":")
     if not sep or not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
         return None
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]
+    if "%" in host:
+        return None  # a zone index names no address another node can reach
     port = int(port_text)
     try:
-        return str(ipaddress.ip_address(host)), port
+        return ip_text(unmapped(ipaddress.ip_address(host))), port
     except ValueError:
         pass
     try:
@@ -618,9 +666,14 @@ def control_endpoint(address: str) -> tuple[str, int] | None:
     except (OSError, UnicodeError):
         return None
     for info in infos:
-        ip = canonical_ip(str(info[4][0]))
-        if ip is not None:
-            return str(ip), port
+        text = str(info[4][0])
+        if "%" in text:
+            continue
+        try:
+            ip = unmapped(ipaddress.ip_address(text))
+        except ValueError:
+            continue
+        return ip_text(ip), port
     return None
 
 
@@ -651,11 +704,15 @@ def build_network_plan(
     if control is None:
         return "the coordinator address has no IP address"
     prefix = settings.allowed_prefix
+    if not private_network(prefix):
+        # Never bind or allow a public network (#8 SEC-3; rule prefix_not_private).
+        return "the peer network is not inside a private address range"
     target = prefix.network_address + 1 if prefix.num_addresses > 2 else prefix.network_address
-    source = system.source_address(target)
-    if source is None:
+    found = system.source_address(target)
+    if found is None:
         return "no route to the peer network"
-    if source.is_loopback or source not in prefix:
+    source = unmapped(found)  # a dual-stack socket may name it ::ffff:a.b.c.d
+    if address_class(source) != PRIVATE_CLASS or not inside(source, (prefix,)):
         return "no interface with an address in the peer network"
     interface = system.interface_of(source)
     if interface is None:
@@ -664,7 +721,7 @@ def build_network_plan(
     if ports is None:
         return "the ephemeral port range is unknown"
     gateway = system.gateway(prefix) or ""
-    ip = str(source)
+    ip = ip_text(source)
     plan = collective_pb2.NetworkPlan(
         schema_version=1,
         node_id=node_id,
@@ -672,9 +729,11 @@ def build_network_plan(
         backend=collective_pb2.NETWORK_BACKEND_ENGINE_LINUX,
         wsl_networking_mode=collective_pb2.WSL_NETWORKING_MODE_UNSPECIFIED,
         gloo_interface=interface,
-        allowed_prefixes=[str(prefix)],
+        allowed_prefixes=[prefix_text(prefix)],
         routes=[
-            collective_pb2.NetworkRoute(prefix=str(prefix), interface=interface, gateway=gateway)
+            collective_pb2.NetworkRoute(
+                prefix=prefix_text(prefix), interface=interface, gateway=gateway
+            )
         ],
     )
     plan.endpoints.add(
@@ -722,14 +781,24 @@ class HostPlanSource:
         self._system = LinuxNetwork() if system is None else system
         self._log = log
         self._last_reason = ""
+        # The control endpoint of this registration: resolved once, so a name with
+        # several addresses (round-robin DNS) never changes the plan between checks
+        # and supersedes an ACCEPTED plan (#8 CR-7).
+        self._control: tuple[str, int] | None = None
+
+    def registration_ended(self) -> None:
+        """The next registration resolves the coordinator address again."""
+        self._control = None
 
     def _detect(self) -> collective_pb2.NetworkPlan | str:
+        if self._control is None:
+            self._control = control_endpoint(self._coordinator)
         return build_network_plan(
             node_id=self._node_id,
             boot_id=self._boot_id,
             engine_backend=self._backend,
             settings=self._settings,
-            control=control_endpoint(self._coordinator),
+            control=self._control,
             system=self._system,
         )
 

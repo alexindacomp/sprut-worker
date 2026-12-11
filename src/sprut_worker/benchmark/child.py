@@ -49,8 +49,23 @@ from sprut_worker.benchmark.workloads import WORKLOADS
 from sprut_worker.memory import is_out_of_memory
 
 
+def prefer_oom_kill(path: str = "/proc/self/oom_score_adj") -> bool:
+    """Makes this child the OOM killer's first choice (1000), never the agent; True if set.
+
+    Raising one's own oom_score_adj needs no privilege; a failure only
+    leaves the default and is not fatal.
+    """
+    try:
+        with open(path, "w", encoding="ascii") as stream:
+            stream.write("1000")
+    except OSError:
+        return False
+    return True
+
+
 def apply_limits(spec: BenchmarkSpec) -> None:
     """Lowers this process's limits to the spec's budget (never raises a limit)."""
+    prefer_oom_kill()
     if spec.device_type == DeviceKind.CPU:
         current = [
             value

@@ -15,7 +15,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
-from google.protobuf.descriptor import MethodDescriptor, ServiceDescriptor
+from google.protobuf.descriptor import FieldDescriptor, MethodDescriptor, ServiceDescriptor
 from google.protobuf.message import Message
 from google.protobuf.message_factory import GetMessageClass
 
@@ -39,15 +39,35 @@ def _protos() -> list[Path]:
 PROTOS = [pytest.param(p, id=p.stem) for p in _protos()]
 
 
-def _declared_services(proto: Path) -> dict[str, list[str]]:
-    """service name -> rpc names, in declaration order, from the proto text."""
-    text = re.sub(r"//[^\n]*", "", proto.read_text(encoding="utf-8"))
-    starts = [(m.group(1), m.end()) for m in _SERVICE.finditer(text)]
+def _block_end(text: str, start: int) -> int:
+    """The index of the ``}`` that closes the block opened just before ``start``.
+
+    Brace depth is counted, so an rpc with an options block (``rpc A(X) returns (Y)
+    { option ...; }``) does not end the service body (#3 QR-1).
+    """
+    depth = 1
+    for index in range(start, len(text)):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return index
+    raise vectors.VectorError(f"unbalanced braces after offset {start}")
+
+
+def _services_in(text: str) -> dict[str, list[str]]:
+    """service name -> rpc names, in declaration order, from proto text."""
+    text = re.sub(r"//[^\n]*", "", text)
     services: dict[str, list[str]] = {}
-    for name, start in starts:
-        body = text[start : text.index("}", start)]
-        services[name] = _RPC.findall(body)
+    for match in _SERVICE.finditer(text):
+        body = text[match.end() : _block_end(text, match.end())]
+        services[match.group(1)] = _RPC.findall(body)
     return services
+
+
+def _declared_services(proto: Path) -> dict[str, list[str]]:
+    return _services_in(proto.read_text(encoding="utf-8"))
 
 
 def _modules(proto: Path) -> tuple[ModuleType, ModuleType]:
@@ -107,6 +127,50 @@ class _RecordingServer:
         self.registered[service] = handlers
 
 
+def _non_empty(cls: type[Message]) -> Message:
+    """An instance of ``cls`` with one field of every kind set (not maps), so it serializes
+    to non-empty bytes when the message has fields (#3 QR-5)."""
+    message = cls()
+    for f in message.DESCRIPTOR.fields:
+        repeated = f.is_repeated
+        if f.type == FieldDescriptor.TYPE_MESSAGE:
+            assert f.message_type is not None
+            if f.message_type.GetOptions().map_entry:
+                continue
+            if repeated:
+                getattr(message, f.name).add()
+            else:
+                getattr(message, f.name).SetInParent()
+            continue
+        if f.type == FieldDescriptor.TYPE_STRING:
+            value: Any = "x"
+        elif f.type == FieldDescriptor.TYPE_BYTES:
+            value = b"x"
+        elif f.type == FieldDescriptor.TYPE_BOOL:
+            value = True
+        elif f.type in (FieldDescriptor.TYPE_FLOAT, FieldDescriptor.TYPE_DOUBLE):
+            value = 1.5
+        else:  # integers and enums (value 1 is a declared enum value or open enum)
+            value = 1
+        if repeated:
+            getattr(message, f.name).append(value)
+        else:
+            setattr(message, f.name, value)
+    return message
+
+
+def test_services_in_counts_brace_depth_of_rpc_option_blocks() -> None:
+    text = """
+    service A {
+      rpc First(X) returns (Y) { option deprecated = true; } // a } in a comment
+      rpc Second(X) returns (Y);
+    }
+    service B { rpc Third(X) returns (Y) {} }
+    """
+
+    assert _services_in(text) == {"A": ["First", "Second"], "B": ["Third"]}
+
+
 def _kind(method: MethodDescriptor) -> str:
     client = "stream" if method.client_streaming else "unary"
     server = "stream" if method.server_streaming else "unary"
@@ -159,11 +223,15 @@ def test_client_stub_binds_every_rpc_to_its_path_and_messages(proto: Path, servi
     assert set(channel.bound) == {f"/sprut.v1.{service}/{m.name}" for m in descriptor.methods}
     for method in descriptor.methods:
         bound = channel.bound[f"/sprut.v1.{service}/{method.name}"]
-        request = _message_class(method.input_type)()
-        response_type = _message_class(method.output_type)
+        request = _non_empty(_message_class(method.input_type))
+        response = _non_empty(_message_class(method.output_type))
         assert bound.kind == _kind(method)
-        assert bound.request_serializer(request) == b""
-        assert type(bound.response_deserializer(b"")) is response_type
+        wire = bound.request_serializer(request)
+        assert wire == request.SerializeToString()
+        assert _message_class(method.input_type).FromString(wire) == request
+        decoded = bound.response_deserializer(response.SerializeToString())
+        assert type(decoded) is type(response)
+        assert decoded == response
 
 
 @pytest.mark.parametrize(("proto", "service"), _all_services())
@@ -182,5 +250,9 @@ def test_servicer_registers_a_handler_for_every_rpc(proto: Path, service: str) -
         handler = handlers[method.name]
         assert handler.request_streaming == method.client_streaming
         assert handler.response_streaming == method.server_streaming
-        assert type(handler.request_deserializer(b"")) is _message_class(method.input_type)
-        assert handler.response_serializer(_message_class(method.output_type)()) == b""
+        request = _non_empty(_message_class(method.input_type))
+        response = _non_empty(_message_class(method.output_type))
+        decoded = handler.request_deserializer(request.SerializeToString())
+        assert type(decoded) is _message_class(method.input_type)
+        assert decoded == request
+        assert handler.response_serializer(response) == response.SerializeToString()

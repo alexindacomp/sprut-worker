@@ -89,6 +89,7 @@ def test_t14_agent_survives_benchmark_faults_and_runs_the_next_command(tmp_path:
         "after": FakeBehaviour.OK,
     }
     handler = FaultByRequest(behaviours)
+    before = set(live_children())  # #4 QR-5: only the children this test starts count
 
     async def main() -> tuple[AgentOutcome, FakeRegistry]:
         stop = asyncio.Event()
@@ -115,7 +116,7 @@ def test_t14_agent_survives_benchmark_faults_and_runs_the_next_command(tmp_path:
     assert (after.status, after.node_id, after.boot_id) == (OK, NODE_ID, BOOT_ID)
     assert after.series[0].median_us == 1000
     assert names(registry)[-2:] == ["DrainNode", "LeaveNode"]
-    assert no_live_children()
+    assert no_live_children(ignore=before)
 
 
 def test_t14_stop_in_the_middle_of_a_benchmark_kills_the_child_before_drain(
@@ -123,6 +124,10 @@ def test_t14_stop_in_the_middle_of_a_benchmark_kills_the_child_before_drain(
 ) -> None:
     handler = FaultByRequest({"p1": FakeBehaviour.HANG})
     observed: dict[str, Any] = {}
+    before = set(live_children())  # #4 QR-5: only the children this test starts count
+
+    def new_children() -> list[int]:
+        return [pid for pid in live_children() if pid not in before]
 
     async def main() -> tuple[AgentOutcome, FakeRegistry]:
         stop = asyncio.Event()
@@ -132,13 +137,13 @@ def test_t14_stop_in_the_middle_of_a_benchmark_kills_the_child_before_drain(
         original_drain = registry.drain_node
 
         async def drain_node(request: Any) -> Any:
-            observed["children_at_drain"] = live_children()
+            observed["children_at_drain"] = new_children()
             return await original_drain(request)
 
         registry.drain_node = drain_node  # type: ignore[method-assign]
 
         async def stop_while_the_child_runs() -> None:
-            while not live_children():
+            while not new_children():
                 await asyncio.sleep(0.01)
             observed["child_was_running"] = True
             stop.set()
@@ -156,4 +161,4 @@ def test_t14_stop_in_the_middle_of_a_benchmark_kills_the_child_before_drain(
     assert registry.named("ReportProfile") == []
     assert observed["children_at_drain"] == []
     assert names(registry)[-2:] == ["DrainNode", "LeaveNode"]
-    assert no_live_children()
+    assert no_live_children(ignore=before)

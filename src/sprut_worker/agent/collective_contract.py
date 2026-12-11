@@ -19,6 +19,15 @@ from typing import Final
 from google.protobuf.descriptor import FieldDescriptor
 from google.protobuf.message import Message
 
+from sprut_worker.addresses import (
+    IpAddress,
+    IpNetwork,
+    canonical_ip,
+    canonical_prefix,
+    ip_text,
+    prefix_text,
+    unmapped,
+)
 from sprut_worker.agent.contract import (
     MAX_STRING_BYTES,
     RPC_DEADLINE_MS,
@@ -28,7 +37,17 @@ from sprut_worker.agent.contract import (
 )
 from sprut_worker.trainer.contract import MAX_WORLD_SIZE, MIN_PORT
 
-__all__ = ["MAX_WORLD_SIZE", "MIN_PORT"]
+__all__ = [
+    "MAX_WORLD_SIZE",
+    "MIN_PORT",
+    "IpAddress",
+    "IpNetwork",
+    "canonical_ip",
+    "canonical_prefix",
+    "ip_text",
+    "prefix_text",
+    "unmapped",
+]
 
 # limits
 PROBE_TIMEOUT_MS: Final = 2000
@@ -177,8 +196,13 @@ MAX_BYTES: Final[dict[str, int]] = {
     "ReportAttemptRequest.detail": 1024,
 }
 MAX_CODE_POINTS: Final[dict[str, int]] = {"ReportAttemptRequest.detail": 256}
-UNSPECIFIED_ALLOWED: Final = frozenset({"NetworkPlan.wsl_networking_mode"})
-EMPTY_ALLOWED: Final = frozenset({"HeartbeatRequest.attempt_id"})
+# 0.10.1 (sprut-contracts#25): NetworkAddress.kind UNSPECIFIED is the control bind's kind
+# (rule 10 refuses it elsewhere); an empty ReportAttemptRequest.plan_digest confirms ABORTED
+# of an attempt the agent never received a PrepareAttempt or StartAttempt for (docs 7.1).
+UNSPECIFIED_ALLOWED: Final = frozenset({"NetworkPlan.wsl_networking_mode", "NetworkAddress.kind"})
+EMPTY_ALLOWED: Final = frozenset(
+    {"HeartbeatRequest.attempt_id", "ReportAttemptRequest.plan_digest"}
+)
 
 
 def items_ok(field: str, count: int) -> bool:
@@ -241,34 +265,23 @@ def message_violation(message: Message) -> str | None:
 
 # --- address classes ----------------------------------------------------------------------
 
-IpAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
-IpNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
-
 _CLASS_NETWORKS: Final[tuple[tuple[str, tuple[IpNetwork, ...]], ...]] = tuple(
     (name, tuple(ipaddress.ip_network(p) for p in prefixes)) for name, prefixes in ADDRESS_CLASSES
 )
 
 
-def canonical_ip(text: str) -> IpAddress | None:
-    """The address when ``text`` is its canonical form (IPv4 dotted, IPv6 RFC 5952), else None."""
-    if "%" in text:
-        return None
-    try:
-        address = ipaddress.ip_address(text)
-    except ValueError:
-        return None
-    return address if str(address) == text else None
-
-
-def canonical_prefix(text: str) -> IpNetwork | None:
-    """The network when ``text`` is a canonical CIDR prefix (no host bits, no zone), else None."""
-    if "%" in text or "/" not in text:
-        return None
-    try:
-        network = ipaddress.ip_network(text, strict=True)
-    except ValueError:
-        return None
-    return network if str(network) == text else None
+def private_network(network: IpNetwork) -> bool:
+    """``network`` lies inside one prefix of the ``private`` address class (no wider)."""
+    for name, networks in _CLASS_NETWORKS:
+        if name != PRIVATE_CLASS:
+            continue
+        for candidate in networks:
+            if isinstance(network, ipaddress.IPv4Network):
+                if isinstance(candidate, ipaddress.IPv4Network) and network.subnet_of(candidate):
+                    return True
+            elif isinstance(candidate, ipaddress.IPv6Network) and network.subnet_of(candidate):
+                return True
+    return False
 
 
 def address_class(address: IpAddress) -> str:

@@ -314,3 +314,22 @@ def test_a_wrong_sum_is_counted_and_fails_the_smoke(
     violations = smoke_result_verdict(SMOKE, result)
     assert "sum_mismatch" in violations
     assert ("unflatten_mismatch" in violations) == (mismatches[1] > 0)
+
+
+def test_a_short_local_buffer_is_a_count_mismatch_before_the_guarded_reduce() -> None:
+    # count is what this rank holds (view.numel()), not the planned size: a short buffer
+    # fails at the status collective, and the guarded all_reduce never runs (#8 CR-8).
+    largest = max(step.elements for step in STEPS)
+    first = next(step for step in STEPS if step.elements == largest)
+    world = World()
+    runner = _runner(world)
+    runner._buffer = runner._buffer[: largest - 1]
+
+    with pytest.raises(TrainerFailure) as error:
+        runner.run()
+
+    assert (error.value.reason_code, error.value.seq) == (
+        ReasonCode.COUNT_MISMATCH,
+        first.status_seq,
+    )
+    assert first.reduce_seq not in {call.seq for call in world.calls}

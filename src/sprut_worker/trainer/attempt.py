@@ -11,7 +11,9 @@ Order on every rank:
    compare them (hello_verdict); on any difference no tensor collective runs
    and the rank fails with failed_seq 0. Rank 0 keeps the store up until every
    rank has read (or the deadline), so all ranks reach the same verdict;
-4. the CPU Gloo process group on the same PrefixStore; then ``joined``;
+4. the CPU Gloo process group on the same PrefixStore; every socket the
+   trainer listens on is bound to the plan's gloo (or, on rank 0, tcpstore)
+   bind address (else TRAINER_FAILED); then ``joined``;
 5. the smoke sequence (smoke.SmokeRunner).
 """
 
@@ -110,6 +112,10 @@ class Attempt:
             max(timeouts.process_group_init_ms, timeouts.collective_ms),
         )
         self._guard.clear()
+        allowed = {spec.gloo_bind_ip}
+        if spec.rank == 0:
+            allowed.add(spec.tcpstore_bind_ip)
+        coll.check_listeners(allowed)
         self._on_joined()
 
         fault = spec.fault

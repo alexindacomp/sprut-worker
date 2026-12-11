@@ -154,8 +154,13 @@ def status_table_verdict(rows: Sequence[Sequence[int]], expected_count: int) -> 
         if code != 0:
             reason = c.STATUS_REASONS.get(code, ReasonCode.TRAINER_FAILED)
             return Abort(reason, rank, "status")
-    if sum(row[f["count"]] for row in rows) != expected_count:
-        return Abort(c.STATUS_COUNT_REASON, None, "count")
+    # Rule 4 per row, ranks ascending (0.10.1, #23 QA-3): every row is visible after the
+    # all_reduce, so +1 on one rank and -1 on another no longer cancel out. Divided, never
+    # multiplied: count x world_size wraps in int64 (review round 1, SEC-4).
+    world_size = len(rows)
+    for rank, row in enumerate(rows):
+        if expected_count % world_size != 0 or row[f["count"]] != expected_count // world_size:
+            return Abort(c.STATUS_COUNT_REASON, rank, "count")
     return None
 
 

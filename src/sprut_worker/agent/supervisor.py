@@ -186,9 +186,12 @@ class Supervisor:
         finally:
             if stdout_drain is None:  # output above its limit, cancellation, or read to its end
                 stdout_drain = asyncio.create_task(_discard(process.stdout))
-            await _reap(process)
-            await _finish(stdout_drain)
-            await _finish(stderr_reader)
+            try:
+                await _reap(process)
+            finally:
+                # Also when the reap re-raises a cancellation: no reader task is left pending.
+                await _finish(stdout_drain)
+                await _finish(stderr_reader)
         returncode = process.returncode
         if returncode is None:  # pragma: no cover - _reap waited for it
             raise RuntimeError("the child was not reaped")

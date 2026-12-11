@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import functools
 import ipaddress
 import socket
 from collections.abc import Callable
@@ -15,9 +16,12 @@ from typing import Any
 import pytest
 
 from sprut.v1 import collective_pb2
+from sprut_worker.addresses import canonical_ip, canonical_prefix
+from sprut_worker.agent import network
 from sprut_worker.agent.collective_contract import IpAddress, IpNetwork
 from sprut_worker.agent.json_form import message_document
 from sprut_worker.agent.network import (
+    HostPlanSource,
     LinuxNetwork,
     NetworkSettings,
     OwnPlan,
@@ -26,6 +30,7 @@ from sprut_worker.agent.network import (
     ProbeResponders,
     build_network_plan,
     control_endpoint,
+    listen_tcp,
     network_plan_hash,
     parse_probe_request,
     probe_reply_line,
@@ -74,15 +79,17 @@ def test_malformed_request_lines_are_refused(line: bytes) -> None:
 LOOPBACK = "127.0.0.1"
 # A wildcard bind the responders must refuse (exact bind only).
 WILDCARD = "0.0.0.0"  # noqa: S104
+# The test host has only loopback: the real listener with loopback admitted as well.
+LOOPBACK_LISTEN = functools.partial(listen_tcp, address_classes=("private", "loopback"))
 
 
-def _own(port: int, allowed: str = "127.0.0.0/8") -> OwnPlan:
+def _own(port: int, allowed: str = "127.0.0.0/8", ip: str = LOOPBACK) -> OwnPlan:
     return OwnPlan(
         node_id=ME,
         plan_hash="0" * 64,
         allowed_prefixes=(ipaddress.ip_network(allowed),),
-        listen=((LOOPBACK, port),),
-        tcpstore_bind_ip=LOOPBACK,
+        listen=((ip, port),),
+        tcpstore_bind_ip=ip,
         gloo_interface="lo",
     )
 
@@ -94,9 +101,9 @@ def _free_port() -> int:
     return port
 
 
-async def _exchange(port: int, data: bytes, wait_s: float = 2.0) -> bytes:
+async def _exchange(port: int, data: bytes, wait_s: float = 2.0, host: str = LOOPBACK) -> bytes:
     """The reply, or b"" when the responder closed (or reset) the connection without one."""
-    reader, writer = await asyncio.open_connection(LOOPBACK, port)
+    reader, writer = await asyncio.open_connection(host, port)
     try:
         writer.write(data)
         await writer.drain()
@@ -114,6 +121,7 @@ def _run_responders(
     body: Callable[[ProbeResponders, int], Any],
     *,
     allowed: str = "127.0.0.0/8",
+    ip: str = LOOPBACK,
     read_timeout_s: float = 2.0,
     max_connections: int = 64,
 ) -> Any:
@@ -124,10 +132,11 @@ def _run_responders(
             ME,
             monotonic=clock.monotonic,
             sleep=clock.sleep,
+            listen=LOOPBACK_LISTEN,
             read_timeout_s=read_timeout_s,
             max_connections=max_connections,
         )
-        await responders.open(ROUND, 55000, _own(port, allowed))
+        await responders.open(ROUND, 55000, _own(port, allowed, ip))
         try:
             return await asyncio.wait_for(body(responders, port), 10)
         finally:
@@ -171,10 +180,39 @@ def test_responder_closes_a_connection_without_a_line_after_the_read_timeout() -
 
 
 def test_responder_ignores_sources_outside_the_allowed_prefixes() -> None:
+    # It listens on 127.0.0.2 (allowed); the connection comes from 127.0.0.1 (not allowed).
     async def body(responders: ProbeResponders, port: int) -> bytes:
-        return await _exchange(port, probe_request_line(REQUEST))
+        assert len(responders._listeners) == 1
+        return await _exchange(port, probe_request_line(REQUEST), host="127.0.0.2")
 
-    assert _run_responders(body, allowed="192.168.1.0/24") == b""
+    assert _run_responders(body, allowed="127.0.0.2/32", ip="127.0.0.2") == b""
+
+
+def test_responder_never_listens_outside_the_allowed_prefixes() -> None:
+    # #8 SEC-3: a bind address outside the own peer network is never listened on.
+    async def body(responders: ProbeResponders, port: int) -> int:
+        return len(responders._listeners)
+
+    assert _run_responders(body, allowed="192.168.1.0/24") == 0
+
+
+@pytest.mark.parametrize(
+    "ip",
+    [
+        pytest.param(LOOPBACK, id="loopback"),
+        pytest.param(WILDCARD, id="wildcard"),
+        pytest.param("203.0.113.7", id="public"),
+        pytest.param("::ffff:192.168.1.11", id="ipv4-mapped"),
+    ],
+)
+def test_listen_tcp_binds_only_an_exact_private_address(ip: str) -> None:
+    async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writer.close()
+
+    with pytest.raises(OSError, match="not an exact private address") as error:
+        asyncio.run(listen_tcp(ip, _free_port(), handler))
+
+    assert error.value.errno == errno.EADDRNOTAVAIL
 
 
 def test_responder_refuses_connections_above_the_cap() -> None:
@@ -208,8 +246,11 @@ def test_responders_close_at_listen_ms_and_stop_answering() -> None:
     async def main() -> tuple[Any, Any, bool]:
         clock = ManualClock()
         port = _free_port()
-        responders = ProbeResponders(ME, monotonic=clock.monotonic, sleep=clock.sleep)
+        responders = ProbeResponders(
+            ME, monotonic=clock.monotonic, sleep=clock.sleep, listen=LOOPBACK_LISTEN
+        )
         await responders.open(ROUND, 55000, _own(port))
+        assert len(responders._listeners) == 1
         await clock.advance_to(54.999)
         open_before = responders.window
         await clock.advance_to(55.0)
@@ -355,7 +396,9 @@ def test_prober_speaks_the_line_protocol_to_a_real_responder() -> None:
     async def main() -> str:
         clock = ManualClock()
         port = _free_port()
-        responders = ProbeResponders(ME, monotonic=clock.monotonic, sleep=clock.sleep)
+        responders = ProbeResponders(
+            ME, monotonic=clock.monotonic, sleep=clock.sleep, listen=LOOPBACK_LISTEN
+        )
         await responders.open(ROUND, 55000, _own(port))
         try:
             prober = Prober(monotonic=clock.monotonic, sleep=clock.sleep)
@@ -447,6 +490,8 @@ def test_no_network_plan_without_a_usable_peer_network_address(
         ("10.0.0.5:7443", ("10.0.0.5", 7443)),
         ("[fd00::1]:7443", ("fd00::1", 7443)),
         ("[fd00:0::1]:7443", ("fd00::1", 7443)),
+        ("[::ffff:10.0.0.5]:7443", ("10.0.0.5", 7443)),  # never advertised IPv4-mapped
+        ("[fe80::1%eth0]:7443", None),  # a zone names no address another node reaches
         ("10.0.0.5", None),
         ("10.0.0.5:0", None),
         ("10.0.0.5:x", None),
@@ -486,3 +531,104 @@ def test_linux_network_reads_routes_ports_and_ipv6_addresses(tmp_path: Path) -> 
     assert system.ephemeral_ports() == (32768, 60999)
     assert system.interface_of(ipaddress.IPv6Address("fd00::11")) == "eth0"
     assert system.interface_of(ipaddress.IPv4Address("127.0.0.1")) == "lo"
+
+
+def test_no_network_plan_for_a_peer_network_outside_the_private_ranges() -> None:
+    public = NetworkSettings(ipaddress.ip_network("203.0.113.0/24"), 29500, 40000)
+
+    plan = build_network_plan(
+        node_id=ME,
+        boot_id="b1111111-1111-4111-8111-111111111111",
+        engine_backend="docker_engine",
+        settings=public,
+        control=("192.168.1.5", 7443),
+        system=FakeSystem(source="203.0.113.7"),
+    )
+
+    assert isinstance(plan, str)
+    assert "private" in plan
+
+
+def test_a_dual_stack_source_address_is_advertised_in_its_ipv4_form() -> None:
+    plan = _plan(FakeSystem(source="::ffff:192.168.1.11"))
+
+    assert isinstance(plan, collective_pb2.NetworkPlan)
+    assert OwnPlan.from_plan(plan).listen == (("192.168.1.11", 29500), ("192.168.1.11", 40000))
+
+
+def test_the_coordinator_address_is_resolved_once_per_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A name with several addresses (round-robin DNS) must not change the plan between
+    # checks of one registration (#8 CR-7).
+    answers = iter([("192.168.1.5", 7443), ("192.168.1.6", 7443), ("192.168.1.7", 7443)])
+    monkeypatch.setattr(network, "control_endpoint", lambda address: next(answers))
+    source = HostPlanSource(
+        node_id=ME,
+        boot_id="b1111111-1111-4111-8111-111111111111",
+        engine_backend="docker_engine",
+        settings=SETTINGS,
+        coordinator_address="coordinator.lan:7443",
+        system=FakeSystem(),
+    )
+
+    def control_ip() -> str:
+        plan = asyncio.run(source.detect())
+        assert plan is not None
+        return next(
+            e.advertised.ip
+            for e in plan.endpoints
+            if e.purpose == collective_pb2.ENDPOINT_PURPOSE_CONTROL
+        )
+
+    assert [control_ip(), control_ip()] == ["192.168.1.5", "192.168.1.5"]
+    source.registration_ended()
+    assert control_ip() == "192.168.1.6"
+
+
+def test_a_dual_stack_resolver_answer_is_never_advertised_ipv4_mapped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #9 item 6: on a dual-stack host getaddrinfo can name the coordinator ::ffff:a.b.c.d and
+    # the source address may come back mapped too; the plan carries only canonical IPv4 text.
+    def resolve(host: str, port: int, *args: Any, **kwargs: Any) -> list[Any]:
+        assert host == "coordinator.lan"
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:192.168.1.5", port, 0, 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    source = HostPlanSource(
+        node_id=ME,
+        boot_id="b1111111-1111-4111-8111-111111111111",
+        engine_backend="docker_engine",
+        settings=SETTINGS,
+        coordinator_address="coordinator.lan:7443",
+        system=FakeSystem(source="::ffff:192.168.1.11"),
+    )
+
+    plan = asyncio.run(source.detect())
+
+    assert plan is not None
+    addresses = [ip for e in plan.endpoints for ip in (e.advertised.ip, e.bind.ip) if ip]
+    control = [
+        e.advertised.ip
+        for e in plan.endpoints
+        if e.purpose == collective_pb2.ENDPOINT_PURPOSE_CONTROL
+    ]
+    assert control == ["192.168.1.5"]
+    assert set(addresses) == {"192.168.1.5", "192.168.1.11"}
+    assert all(canonical_ip(ip) is not None for ip in addresses)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("::ffff:192.168.1.11", id="mixed-notation"),
+        pytest.param("::ffff:c0a8:10b", id="hex-notation"),
+        pytest.param("0:0:0:0:0:ffff:c0a8:10b", id="full-notation"),
+    ],
+)
+def test_an_ipv4_mapped_address_is_never_canonical_in_any_notation(text: str) -> None:
+    # #9 item 6 (rule 11 address_format, 0.10.1): what the agent advertises, binds and accepts.
+    assert canonical_ip(text) is None
+    assert canonical_prefix(f"{text}/128") is None
+    assert canonical_ip("192.168.1.11") is not None

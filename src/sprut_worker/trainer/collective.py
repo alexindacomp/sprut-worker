@@ -8,17 +8,18 @@
   torch joins prefix and key with "/", so the first message of rank r is
   ``sprut/{attempt_id}/hello/{rank}``. The process group uses the same prefix,
   so a retry never meets an old attempt's keys.
-- Gloo binds the address of GLOO_SOCKET_IFNAME (set by the caller).
+- Gloo binds the address of GLOO_SOCKET_IFNAME (set by the caller), not an
+  exact address; check_listeners verifies after the init that every socket
+  the trainer listens on is bound to the plan's address (#8 SEC-2).
 """
 
 from __future__ import annotations
 
 import contextlib
 import datetime
-import json
 import socket
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any, Final
 
 import torch
@@ -28,10 +29,13 @@ import torch.distributed as dist
 # without an explicit export, which mypy --strict does not accept).
 from torch._C._distributed_c10d import Store, TCPStore
 
+from sprut_worker.addresses import IpAddress, ip_text, unmapped
 from sprut_worker.agent.canonical_json import canonicalize
+from sprut_worker.benchmark.protocol import ProtocolError, loads
 from sprut_worker.memory import is_out_of_memory
 from sprut_worker.trainer import contract as c
 from sprut_worker.trainer.contract import ReasonCode
+from sprut_worker.trainer.host import listening_sockets
 from sprut_worker.trainer.protocol import MAX_HELLO_BYTES
 
 HELLO_DONE_KEY: Final = "hello_done"
@@ -118,14 +122,17 @@ def open_store(rank: int, rendezvous_ip: str, port: int, bind_ip: str, timeout_m
 
 
 def _parse_hello(raw: bytes) -> dict[str, Any]:
-    """A first message as read; a malformed one compares unequal in every field."""
+    """A first message as read; a malformed one compares unequal in every field.
+
+    The spec parser's ``loads`` (size first, then UTF-8 JSON object without
+    NaN or duplicate members; RecursionError included) decides what is
+    malformed. The TCPStore returns the whole value before the size check.
+    """
     try:
-        if len(raw) > MAX_HELLO_BYTES:
-            raise ValueError
-        value = json.loads(raw.decode("utf-8"))
-        if not isinstance(value, dict) or not all(isinstance(v, str) for v in value.values()):
-            raise ValueError
-    except ValueError:
+        value = loads(raw, MAX_HELLO_BYTES, "first message")
+    except ProtocolError:
+        return {"malformed": "true"}
+    if not all(isinstance(v, str) for v in value.values()):
         return {"malformed": "true"}
     return value
 
@@ -194,6 +201,27 @@ def init_process_group(store: Store, rank: int, world_size: int, timeout_ms: int
         if reason == ReasonCode.COLLECTIVE_TIMEOUT:
             reason = ReasonCode.RENDEZVOUS_TIMEOUT
         raise TrainerFailure(reason, 0, f"process group: {exc}") from None
+
+
+def check_listeners(
+    allowed: Collection[str],
+    listening: Callable[[], list[tuple[IpAddress, int]] | None] = listening_sockets,
+) -> None:
+    """Every socket this trainer listens on is bound to one of ``allowed``; else TRAINER_FAILED.
+
+    Gloo binds the address of GLOO_SOCKET_IFNAME, which is the plan's gloo
+    bind address only when the interface holds that one address (#8 SEC-2).
+    An IPv4-mapped bind counts as its IPv4 address; a wildcard never passes.
+    """
+    sockets = listening()
+    if sockets is None:
+        raise TrainerFailure(ReasonCode.TRAINER_FAILED, 0, "listening sockets are unreadable")
+    for address, port in sockets:
+        text = ip_text(unmapped(address))
+        if text not in allowed:
+            raise TrainerFailure(
+                ReasonCode.TRAINER_FAILED, 0, f"listens on {text} port {port}, not a planned bind"
+            )
 
 
 class GlooCollective:

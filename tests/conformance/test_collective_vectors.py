@@ -15,6 +15,7 @@ scenarios are not the agent's and are not run here.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -39,6 +40,7 @@ from sprut_worker.agent.network import (
     OwnPlan,
     Prober,
     ProbeResponders,
+    network_plan_hash,
     parse_probe_request,
     probe_reply_line,
     probe_violation,
@@ -57,13 +59,19 @@ LIMITS = "collectives/request-limits.json"
 _MESSAGES: dict[str, type[Message]] = {
     "network_plan": collective_pb2.NetworkPlan,
     "attempt_plan": collective_pb2.AttemptPlan,
+    "network_probe": collective_pb2.NetworkProbe,
+    "start_attempt": collective_pb2.StartAttempt,
+    "abort_attempt": collective_pb2.AbortAttempt,
 }
+# Every canonical-json object-hash vector of a collective message (the payloads the agent
+# verifies against Command.digest).
+_OBJECT_HASHES = [f"object-hash-{kind.replace('_', '-')}.json" for kind in _MESSAGES]
 
 
 # --- JSON forms and hashes ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["object-hash-network-plan.json", "object-hash-attempt-plan.json"])
+@pytest.mark.parametrize("name", _OBJECT_HASHES)
 def test_json_form_round_trip_and_object_hash(name: str) -> None:
     case = vectors.load(f"canonical-json/{name}")
     kind = case["expected_kind"]
@@ -265,6 +273,9 @@ class _FixedPlan:
     async def detect(self) -> collective_pb2.NetworkPlan | None:
         return self.plan
 
+    def registration_ended(self) -> None:
+        pass
+
 
 class _Listener:
     def __init__(self, opened: list[tuple[str, int]], ip: str, port: int) -> None:
@@ -395,6 +406,82 @@ class _NoLauncher:
         raise AssertionError("no trainer in these vectors")
 
 
+# --- NetworkPlan: the agent's address and prefix rules against the coordinator's verdicts --------
+
+NETWORK_PLANS = "collectives/network-plans.json"
+_NETWORK_ORDER = [
+    rule["violation"]
+    for rule in json.loads(
+        (vectors.CONTRACTS_DIR / "registry" / "collectives.json").read_text(encoding="utf-8")
+    )["network"]["violations"]
+]
+
+
+def _checked_addresses(plan: dict[str, Any]) -> list[str]:
+    """Every address the address_format rule reads: advertised ones and tcpstore/gloo binds."""
+    out = [e["advertised"]["ip"] for e in plan["endpoints"]]
+    out += [e["bind"]["ip"] for e in plan["endpoints"] if e["purpose"] != "control"]
+    return out
+
+
+@vectors.parametrize_cases(NETWORK_PLANS)
+def test_agent_address_rules_agree_with_network_plans(case: dict[str, Any]) -> None:
+    # The agent's canonical_ip / canonical_prefix (what it advertises, binds and accepts) must
+    # refuse exactly what the coordinator refuses as address_format / prefix_invalid (#9 item 6).
+    plan, expected = case["plan"], case["expected"]
+    violation = expected.get("violation")
+
+    def checked_after(rule: str) -> bool:
+        return violation is None or _NETWORK_ORDER.index(violation) > _NETWORK_ORDER.index(rule)
+
+    prefixes = plan["allowed_prefixes"]
+    prefixes_ok = (
+        bool(prefixes)
+        and len(set(prefixes)) == len(prefixes)
+        and all(cc.canonical_prefix(p) is not None for p in prefixes)
+    )
+    if checked_after("prefix_invalid"):
+        assert prefixes_ok
+    if violation == "prefix_invalid":
+        assert not prefixes_ok
+    if checked_after("endpoint_duplicate"):
+        addresses_ok = all(cc.canonical_ip(ip) is not None for ip in _checked_addresses(plan))
+        control_bind = [e["bind"]["ip"] for e in plan["endpoints"] if e["purpose"] == "control"]
+        if checked_after("address_format"):
+            assert addresses_ok
+        if violation == "address_format":
+            assert not addresses_ok or control_bind != [""]
+    if violation is None:
+        message = collective_pb2.NetworkPlan()
+        fill_message(plan, message)
+        assert network_plan_hash(message) == expected["plan_hash"]
+        own = OwnPlan.from_document(plan)
+        endpoints = {e["purpose"]: e for e in plan["endpoints"]}
+        assert own.gloo_bind_ip == endpoints["gloo"]["bind"]["ip"]
+        tcpstore = endpoints["tcpstore"]
+        assert own.tcpstore == (tcpstore["advertised"]["ip"], tcpstore["port"])
+
+
+@vectors.parametrize_cases(PREFLIGHT)
+def test_probe_members_refuses_exactly_the_invalid_rounds(case: dict[str, Any]) -> None:
+    # The report verdicts of these cases are the coordinator's; the agent's part is the member
+    # list its NetworkProbe check accepts (member-id-not-canonical: an uppercase node_id).
+    members = case["members"]
+    probe = {
+        "kind": "network_probe",
+        "round_id": "00000000-0000-4000-8000-000000000000",
+        "members": members,
+        "targets": [],
+        "probe_timeout_ms": cc.PROBE_TIMEOUT_MS,
+        "probe_window_ms": cc.PROBE_WINDOW_MS,
+        "listen_ms": cc.PROBE_LISTEN_MS,
+    }
+
+    violation = probe_violation(None, members[0], probe)
+
+    assert (violation == "probe_members") == (case["expected"]["result"] == "invalid_round")
+
+
 # --- every case of every agent-side file is run ------------------------------------------------
 
 
@@ -411,6 +498,18 @@ class _NoLauncher:
             "eligibility_cases",
             id="network-preflight-eligibility",
         ),
+        pytest.param(
+            test_probe_members_refuses_exactly_the_invalid_rounds,
+            PREFLIGHT,
+            "cases",
+            id="network-preflight-members",
+        ),
+        pytest.param(
+            test_agent_address_rules_agree_with_network_plans,
+            NETWORK_PLANS,
+            "cases",
+            id="network-plans",
+        ),
     ],
 )
 def test_runner_covers_every_case_of_its_vector_file(test: Any, relative: str, key: str) -> None:
@@ -419,3 +518,57 @@ def test_runner_covers_every_case_of_its_vector_file(test: Any, relative: str, k
     ids = [str(p.id) for p in marks[0].args[1]]
 
     assert ids == [case["name"] for case in vectors.load(relative)[key]]
+
+
+# Files (and keys) the worker does not replay, each with the reason.
+COORDINATOR_ONLY = {
+    ("collectives/attempt-scenarios.json", "scenarios"): (
+        "the coordinator's attempt state machine; the agent's side is agent-attempt-actions"
+    ),
+    ("collectives/preflight-rounds.json", "scenarios"): "the coordinator's round scheduling",
+    ("collectives/attempt-plans.json", "cases"): (
+        "the coordinator's full AttemptPlan validation; the agent's subset is agent_cases"
+    ),
+}
+# Replayed by the trainer (tests/trainer/test_vectors.py checks its own coverage).
+TRAINER_FILES = {
+    "collectives/tensor-schemas.json",
+    "collectives/collective-checks.json",
+    "collectives/latency-reports.json",
+}
+
+
+def test_every_collectives_vector_file_is_replayed_or_coordinator_only() -> None:
+    covered = {
+        (LIMITS, "cases"),
+        (ACTIONS, "cases"),
+        (PROBES, "cases"),
+        (PLANS, "agent_cases"),
+        (PREFLIGHT, "eligibility_cases"),
+        (PREFLIGHT, "cases"),
+        (NETWORK_PLANS, "cases"),
+    }
+    for path in sorted((vectors.VECTORS_DIR / "collectives").glob("*.json")):
+        relative = f"collectives/{path.name}"
+        if relative in TRAINER_FILES:
+            continue
+        keys = {k for k, v in vectors.load(relative).items() if isinstance(v, list)}
+        for key in keys:
+            assert (relative, key) in covered or (relative, key) in COORDINATOR_ONLY, (
+                f"{relative} {key} is neither replayed nor coordinator-only"
+            )
+
+
+def test_every_collective_object_hash_vector_is_replayed() -> None:
+    directory = vectors.VECTORS_DIR / "canonical-json"
+    hashed = {p.name for p in directory.glob("object-hash-*.json")}
+    kinds = {
+        vectors.load(f"canonical-json/{name}").get("expected_kind", ""): name for name in hashed
+    }
+    collective = {name for kind, name in kinds.items() if hasattr(collective_pb2, _camel(kind))}
+
+    assert collective <= set(_OBJECT_HASHES)
+
+
+def _camel(kind: str) -> str:
+    return "".join(part.title() for part in kind.split("_"))

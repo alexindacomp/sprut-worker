@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Re-resolves the hashed dependency locks inside the pinned Python base image
-# (ARG PYTHON_IMAGE of the Dockerfile); nothing is installed on the host.
+# (the FROM ... AS base line of the Dockerfile); nothing is installed on the
+# host. CI (job locks) runs it and fails if requirements/ changes, so a
+# dependency edited in pyproject.toml without re-locking is caught.
 #
 #   requirements/tools.txt        uv, the resolver (from requirements/tools.in)
 #   requirements/runtime.txt      [project] dependencies of pyproject.toml: the
@@ -44,9 +46,9 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-image="$(sed -n 's/^ARG PYTHON_IMAGE=//p' "$root/Dockerfile")"
-if [[ -z "$image" ]]; then
-  echo "lock: ARG PYTHON_IMAGE not found in Dockerfile" >&2
+image="$(sed -n 's/^FROM \([^ ]*@sha256:[0-9a-f]\{64\}\) AS base$/\1/p' "$root/Dockerfile")"
+if [[ -z "$image" || "$image" == *$'\n'* ]]; then
+  echo "lock: no single digest-pinned 'FROM <image>@sha256:<digest> AS base' in Dockerfile" >&2
   exit 1
 fi
 
@@ -57,7 +59,9 @@ case "${1:-}" in
   *) echo "usage: scripts/lock.sh [--upgrade]" >&2; exit 2 ;;
 esac
 
+# Network on (PyPI, download.pytorch.org); otherwise hardened like scripts/dev.sh.
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e UV_NO_CACHE=1 \
+  --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 \
   -v "$root:/src" -w /src "$image" bash -euo pipefail -c '
     pypi=https://pypi.org/simple
     pytorch=https://download.pytorch.org/whl/cpu

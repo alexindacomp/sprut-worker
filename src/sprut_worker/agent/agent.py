@@ -40,10 +40,13 @@ from sprut_worker.agent.commands import (
     stamp_profile,
 )
 from sprut_worker.agent.contract import (
+    HEARTBEAT_INTERVAL_MAX_MS,
+    HEARTBEAT_INTERVAL_MIN_MS,
     HEARTBEAT_INTERVAL_MS,
     MAX_COMMANDS_PER_POLL,
     RETRY_BACKOFF_INITIAL_MS,
     RETRY_BACKOFF_MAX_MS,
+    WIRE_CODE_PATTERN,
     AgentCheck,
     ReasonCode,
     RegistryState,
@@ -200,6 +203,26 @@ class _RegistrationLost(Exception):
     """LEASE_EXPIRED: register (and preflight) again in the same boot."""
 
 
+class _Rejoin(Exception):
+    """The registration was left on purpose (a stale DRAINING record): register again."""
+
+
+def wire_code(value: str) -> str:
+    """A coordinator-sent state or reason code as the agent logs and keeps it (#4 SEC-1).
+
+    Codes are ``[A-Z0-9_]{0,63}``; anything else is replaced by "" (never
+    logged as sent: it could forge log lines or the host's outcome).
+    """
+    return value if WIRE_CODE_PATTERN.fullmatch(value) else ""
+
+
+def heartbeat_seconds(interval_ms: int) -> float:
+    """The coordinator's heartbeat interval within the agent's bounds (0: the contract's)."""
+    if interval_ms <= 0:
+        interval_ms = HEARTBEAT_INTERVAL_MS
+    return min(max(interval_ms, HEARTBEAT_INTERVAL_MIN_MS), HEARTBEAT_INTERVAL_MAX_MS) / 1000
+
+
 class _Stopped(Exception):
     def __init__(self, outcome: AgentOutcome) -> None:
         super().__init__(outcome.reason_code or outcome.error)
@@ -325,6 +348,8 @@ class Agent:
                 await self._serve()
             except _Stopped as stop:
                 return stop.outcome
+            except _Rejoin:
+                await self._clock.sleep(self._clock.jitter(self._rejoin.take()))
             except _RegistrationLost:
                 self._event(
                     logging.WARNING, "registration lost", reason_code=ReasonCode.LEASE_EXPIRED
@@ -344,13 +369,12 @@ class Agent:
         except (RpcError, CoordinatorUnreachable) as exc:
             raise self._stopped_by(exc) from None
         self._registered = True
-        self._state = registered.state
-        self._heartbeat_s = (registered.heartbeat_interval_ms or HEARTBEAT_INTERVAL_MS) / 1000
-        self._event(
-            logging.INFO, "registered", state=registered.state, reason_code=registered.reason_code
-        )
-        if registered.state == RegistryState.REJECTED:
-            raise _Stopped(AgentOutcome(registered.reason_code, registered.state))
+        state, reason = wire_code(registered.state), wire_code(registered.reason_code)
+        self._state = state
+        self._heartbeat_s = heartbeat_seconds(registered.heartbeat_interval_ms)
+        self._event(logging.INFO, "registered", state=state, reason_code=reason)
+        if state == RegistryState.REJECTED:
+            raise _Stopped(AgentOutcome(reason, state))
 
         results = await self._preflight.evaluate(self._capabilities)
         checks = [
@@ -372,15 +396,35 @@ class Agent:
             raise self._stopped_by(exc) from None
         except CoordinatorUnreachable as exc:
             raise self._stopped_by(exc) from None
-        self._state = preflight.state
+        state, reason = wire_code(preflight.state), wire_code(preflight.reason_code)
+        self._state = state
         self._event(
-            logging.INFO,
+            logging.INFO if state == RegistryState.READY else logging.WARNING,
             "preflight reported",
-            state=preflight.state,
-            reason_code=preflight.reason_code,
+            state=state,
+            reason_code=reason,
         )
-        if preflight.state == RegistryState.REJECTED:
-            raise _Stopped(AgentOutcome(preflight.reason_code, preflight.state))
+        if state == RegistryState.REJECTED:
+            raise _Stopped(AgentOutcome(reason, state))
+        if state == RegistryState.DRAINING:
+            # A record left DRAINING by an earlier agent process of this boot (its LeaveNode
+            # failed, restart within the lease) would never get work (#4 CR-1): leave it,
+            # then register again (OFFLINE -> REGISTERED).
+            await self._leave_stale()
+            raise _Rejoin
+
+    async def _leave_stale(self) -> None:
+        request = registry_pb2.LeaveNodeRequest(node_id=self._node_id, boot_id=self._boot_id)
+        try:
+            left = await self._registry.leave_node(request)
+        except RpcError as exc:
+            if exc.registration_lost:
+                return  # nothing left to leave: register again
+            raise self._stopped_by(exc) from None
+        except CoordinatorUnreachable as exc:
+            raise self._stopped_by(exc) from None
+        self._state = wire_code(left.state)
+        self._event(logging.WARNING, "left a draining registration", state=self._state)
 
     async def _serve(self) -> None:
         heartbeats = asyncio.create_task(self._heartbeat_loop(), name="sprut-agent-heartbeat")
@@ -412,7 +456,7 @@ class Agent:
         request = {"node_id": self._node_id, "boot_id": self._boot_id}
         try:
             drained = await self._registry.drain_node(registry_pb2.DrainNodeRequest(**request))
-            self._state = drained.state
+            self._state = wire_code(drained.state)
         except CoordinatorUnreachable as exc:
             return _merge(outcome, self._stopped_by(exc).outcome)
         except RpcError as exc:
@@ -424,9 +468,9 @@ class Agent:
         except (RpcError, CoordinatorUnreachable) as exc:
             return _merge(outcome, self._stopped_by(exc).outcome)
         self._registered = False
-        self._state = left.state
-        self._event(logging.INFO, "left", state=left.state)
-        return AgentOutcome(outcome.reason_code, left.state, outcome.error)
+        self._state = wire_code(left.state)
+        self._event(logging.INFO, "left", state=self._state)
+        return AgentOutcome(outcome.reason_code, self._state, outcome.error)
 
     def _stopped_by(self, exc: RpcError | CoordinatorUnreachable) -> _Stopped:
         if isinstance(exc, CoordinatorUnreachable):
@@ -475,9 +519,9 @@ class Agent:
                     reason_code=exc.reason_code,
                 )
             else:
-                self._state = beat.state
+                self._state = wire_code(beat.state)
                 if beat.heartbeat_interval_ms:
-                    self._heartbeat_s = beat.heartbeat_interval_ms / 1000
+                    self._heartbeat_s = heartbeat_seconds(beat.heartbeat_interval_ms)
                 if beat.stale:
                     self._event(logging.WARNING, "heartbeat stale", sequence=request.sequence)
                 else:
@@ -551,8 +595,9 @@ class Agent:
             decision = self._gate.accept(command)
         except LedgerError as exc:
             raise _Stopped(AgentOutcome(state=self._state, error=str(exc))) from None
+        refused = decision.action in (CommandAction.REFUSE, CommandAction.CONFLICT)
         self._event(
-            logging.INFO if decision.action != CommandAction.REFUSE else logging.WARNING,
+            logging.WARNING if refused else logging.INFO,
             "command",
             request_id=decision.request_id,
             action=decision.action,

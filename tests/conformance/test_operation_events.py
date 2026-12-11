@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import Any
+
+import pytest
 
 import sprut
 from sprut.v1 import common_pb2
@@ -17,11 +20,34 @@ def test_generated_code_matches_vector_contracts_version() -> None:
     assert vectors.contracts_version() == sprut.CONTRACTS_VERSION
 
 
+_SEMVER = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
+
+
+def _release(version: str) -> tuple[int, int, int]:
+    """major, minor, patch of a SemVer version; pre-release and build parts are allowed."""
+    match = _SEMVER.fullmatch(version)
+    assert match is not None, f"contracts/VERSION {version!r} is not SemVer"
+    return int(match[1]), int(match[2]), int(match[3])
+
+
+@pytest.mark.parametrize(
+    ("version", "release"),
+    [
+        ("0.10.1", (0, 10, 1)),
+        ("0.11.0-rc.1", (0, 11, 0)),
+        ("1.0.0+build.7", (1, 0, 0)),
+    ],
+)
+def test_release_reads_semver_with_pre_release_and_build(
+    version: str, release: tuple[int, int, int]
+) -> None:
+    # #3 QR-4: a pre-release VERSION must not break the floor check below.
+    assert _release(version) == release
+
+
 def test_contracts_are_at_least_the_release_with_the_node_registry() -> None:
     # 0.9.0 is the first release with registry.proto and node-registry vectors.
-    major, minor, patch = (int(part) for part in vectors.contracts_version().split("."))
-
-    assert (major, minor, patch) >= (0, 9, 0)
+    assert _release(vectors.contracts_version()) >= (0, 9, 0)
 
 
 def test_producer_vectors_cover_every_event_type() -> None:

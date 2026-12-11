@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import io
 import os
+import subprocess
+import sys
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from sprut_worker.agent.canonical_json import object_hash
 from sprut_worker.benchmark.protocol import ProtocolError
+from sprut_worker.trainer import child
 from sprut_worker.trainer.child import run
 from sprut_worker.trainer.contract import ReasonCode, Status
 from sprut_worker.trainer.protocol import (
+    AGENT_PID_ENV,
     EXIT_USAGE,
     MAX_EVENT_BYTES,
     CollectiveLatency,
@@ -53,9 +58,10 @@ def test_a_spec_round_trips_with_its_checked_plan() -> None:
     fault = Fault(tensors=launcher.MLP[::-1], status_at=StatusFault(3, Status.ERROR))
     raw = _spec_bytes(plan, fault=fault)
 
-    spec, checked = TrainerSpec.from_bytes(raw)
+    spec, checked = TrainerSpec.from_bytes(raw, faults_allowed=True)
 
     assert spec.fault == fault
+    assert spec.gloo_bind_ip == "127.0.0.1"
     assert (spec.rank, spec.tcpstore_bind_ip, spec.gloo_interface) == (0, "127.0.0.1", "lo")
     assert checked.plan_digest == object_hash(plan, "attempt_plan")
     assert checked.ranks == (1, 0)
@@ -133,11 +139,77 @@ def test_timeout_and_smoke_bounds(timeouts: dict[str, int], smoke: dict[str, Any
         pytest.param({"rank": 2}, id="rank-outside-world"),
         pytest.param({"gloo_interface": "../eth0"}, id="interface-path"),
         pytest.param({"rank": 1}, id="bind-on-rank-1"),
+        pytest.param({"gloo_bind_ip": ""}, id="no-gloo-bind"),
+        pytest.param({"gloo_bind_ip": "0.0.0.0"}, id="wildcard-gloo-bind"),  # noqa: S104
+        pytest.param({"gloo_bind_ip": "::ffff:127.0.0.1"}, id="ipv4-mapped-gloo-bind"),
+        pytest.param({"gloo_bind_ip": "127.000.0.1"}, id="non-canonical-gloo-bind"),
     ],
 )
 def test_malformed_specs_are_refused(changes: dict[str, Any]) -> None:
     with pytest.raises(ProtocolError):
         TrainerSpec.from_bytes(_spec_bytes(_plan(), **changes))
+
+
+def test_a_fault_is_refused_outside_the_test_harness() -> None:
+    # #8 SEC-1: the fault injection only exists for the trainer tests.
+    fault = Fault(tensors=launcher.MLP[::-1], status_at=None)
+    raw = _spec_bytes(_plan(), fault=fault)
+
+    with pytest.raises(ProtocolError, match="fault"):
+        TrainerSpec.from_bytes(raw)
+    assert TrainerSpec.from_bytes(_spec_bytes(_plan()))[0].fault is None
+
+
+@pytest.mark.parametrize(
+    "agent_pid",
+    [
+        pytest.param(None, id="missing"),
+        pytest.param("x", id="not-a-pid"),
+        pytest.param("4242", id="not-the-parent"),
+    ],
+)
+def test_a_trainer_not_started_by_its_agent_fails_before_the_rendezvous(
+    agent_pid: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #8 SEC-1: the parent-death signal is armed against the agent pid from the environment;
+    # a mismatch (or no pid) means the agent already died, or someone else started it.
+    armed: list[int] = []
+
+    def arm(pid: int) -> bool:
+        armed.append(pid)
+        return False
+
+    monkeypatch.setattr(child, "die_with_parent", arm)
+    env = {"RANK": "0", "WORLD_SIZE": "2"}
+    if agent_pid is not None:
+        env[AGENT_PID_ENV] = agent_pid
+    read, write = os.pipe()
+    try:
+        code = run(io.BytesIO(_spec_bytes(_plan())), write, io.StringIO(), env)
+    finally:
+        os.close(write)
+    with os.fdopen(read, "rb") as out:
+        events = out.read()
+
+    assert code != 0
+    assert b"parent-death signal not set" in events
+    assert armed == ([4242] if agent_pid == "4242" else [])
+
+
+def test_the_parent_death_signal_holds_only_under_the_named_parent() -> None:
+    # In a child process, so the pytest process gets no parent-death signal.
+    probe = (
+        "import os, sys\n"
+        "from sprut_worker.trainer.host import die_with_parent\n"
+        "ok = die_with_parent(os.getppid()) and not die_with_parent(os.getpid())\n"
+        "sys.exit(0 if ok else 3)\n"
+    )
+    src = Path(__file__).resolve().parents[2] / "src"
+    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(src)}
+
+    done = subprocess.run([sys.executable, "-c", probe], env=env, timeout=60, check=False)  # noqa: S603
+
+    assert done.returncode == 0
 
 
 def test_a_malformed_spec_exits_with_usage_and_writes_no_event() -> None:

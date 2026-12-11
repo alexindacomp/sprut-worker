@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request cancels its running checks; pushes to
+# master always run to the end.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # Lint, type check, unit/conformance tests and the codegen drift check, with
   # the same commands as locally (scripts/check.sh). Every tool runs in the dev
@@ -15,11 +21,24 @@ jobs:
   # requirements/dev.txt installed with pip --require-hashes).
   checks:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
           persist-credentials: false
+
+      # The submodule must sit exactly on the release tag of its own VERSION
+      # (the checkout is shallow and has no tags: fetch that one tag).
+      - name: contracts submodule is on the tag of contracts/VERSION
+        run: |
+          tag="v$(cat contracts/VERSION)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad contracts/VERSION: $tag"; exit 1; }
+          git -C contracts fetch --quiet --depth=1 --no-tags origin "refs/tags/$tag:refs/tags/$tag"
+          head="$(git -C contracts rev-parse HEAD)"
+          tagged="$(git -C contracts rev-parse "$tag^{commit}")"
+          echo "contracts HEAD $head, $tag $tagged"
+          test "$head" = "$tagged"
 
       - name: dev container (hashed dev lock)
         run: docker build --quiet --target dev -t sprut-worker-dev:local .
@@ -36,10 +55,34 @@ jobs:
       - name: generated code is up to date
         run: scripts/check.sh codegen
 
+  # The hashed locks match pyproject.toml: scripts/lock.sh (network: PyPI and
+  # the PyTorch CPU index) keeps every current pin that is still allowed, so it
+  # changes requirements/ only when pyproject.toml (or an index's file list for
+  # a pinned version) moved without a re-lock.
+  locks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: locks are up to date (scripts/lock.sh)
+        run: |
+          scripts/lock.sh
+          changed="$(git status --porcelain -- requirements/)"
+          if [ -n "$changed" ]; then
+            echo "requirements/ is out of date; run scripts/lock.sh and commit the result:"
+            echo "$changed"
+            git diff -- requirements/
+            exit 1
+          fi
+
   # Worker image (Dockerfile): built and checked, never pushed.
   image:
     needs: checks
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,22 +92,8 @@ jobs:
       - name: docker build
         run: docker build --build-arg VERSION=0.0.0-ci -t sprut-worker:ci .
 
-      - name: image runs as non-root and reports its versions offline
-        run: |
-          user="$(docker image inspect --format '{{.Config.User}}' sprut-worker:ci)"
-          echo "user: $user"
-          test "$user" = "65532:65532"
-          docker run --rm --network none sprut-worker:ci version | tee version.txt
-          grep -qx "sprut-worker 0.0.0-ci" version.txt
-          grep -qx "sprut-contracts $(cat contracts/VERSION)" version.txt
-          test "$(wc -l < version.txt)" -eq 2
-
-      # No model weights in the image (invariant: no model in the installer).
-      - name: image holds no model weight files
-        run: |
-          found="$(docker run --rm --network none --user 0:0 --entrypoint find sprut-worker:ci / -xdev \
-            -type f \( -name '*.safetensors' -o -name '*.gguf' -o -name '*.ggml' \
-            -o -name '*.pt' -o -name '*.pth' -o -name '*.ckpt' -o -name '*.onnx' \) -print)"
-          if [ -n "$found" ]; then
-            echo "model weight files in the image:"; echo "$found"; exit 1
-          fi
+      # User 65532, version offline, generated stubs/grpc/torch import, no pip,
+      # root-owned code without group/other write, no setuid/setgid files, no
+      # model weight files, no unexpected file over 50 MiB.
+      - name: image checks (scripts/check-image.sh)
+        run: scripts/check-image.sh sprut-worker:ci 0.0.0-ci

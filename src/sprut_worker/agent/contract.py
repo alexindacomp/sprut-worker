@@ -19,6 +19,13 @@ import grpc
 # limits (docs/node-registry.md 3)
 HEARTBEAT_INTERVAL_MS: Final = 5000
 LEASE_MS: Final = 20000
+# The agent's own bounds of a coordinator-sent heartbeat_interval_ms (#4 SEC-1): the
+# registry fixes 5000 with a lease of 20000; never faster than one heartbeat per second
+# (no hot loop) and never slower than two per lease (the lease never lapses between them).
+HEARTBEAT_INTERVAL_MIN_MS: Final = 1000
+HEARTBEAT_INTERVAL_MAX_MS: Final = LEASE_MS // 2
+# A state or reason code from the coordinator (#4 SEC-1); anything else is not logged as is.
+WIRE_CODE_PATTERN: Final = re.compile(r"^[A-Z0-9_]{0,63}$")
 RPC_DEADLINE_MS: Final = 5000
 COMMAND_POLL_DEADLINE_MS: Final = 20000
 PROFILE_DEADLINE_MAX_MS: Final = 120000

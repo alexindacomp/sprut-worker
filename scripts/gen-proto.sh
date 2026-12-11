@@ -10,8 +10,13 @@
 # both (mypy-protobuf), and src/sprut/__init__.py with CONTRACTS_VERSION, the
 # contracts/VERSION the code was generated from.
 #
+# Every *.proto of contracts/proto must be in sprut/v1 (the only package this
+# script writes an __init__.py for); a proto anywhere else fails the run
+# instead of being skipped.
+#
 # Usage: scripts/gen-proto.sh          regenerate src/sprut
 #        scripts/gen-proto.sh --check  regenerate and fail if src/sprut changed
+#                                      (on the host only: it compares with git)
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -32,9 +37,25 @@ if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 1
 fi
 
+others=()
+while IFS= read -r -d '' proto; do
+  [[ "$(dirname "$proto")" == contracts/proto/sprut/v1 ]] || others+=("$proto")
+done < <(find contracts/proto -name '*.proto' -print0)
+if [[ ${#others[@]} -gt 0 ]]; then
+  echo "gen-proto: protos outside contracts/proto/sprut/v1 are not generated:" >&2
+  printf '  %s\n' "${others[@]}" >&2
+  echo "gen-proto: extend scripts/gen-proto.sh for the new package" >&2
+  exit 1
+fi
+
 # Inside the dev container (SPRUT_DEV_CONTAINER, set by its image) the pinned
-# tools are on PATH; anywhere else they run through scripts/dev.sh.
+# tools are on PATH; anywhere else they run through scripts/dev.sh. --check
+# compares with the git index, and the dev container has no git.
 if [[ -n "${SPRUT_DEV_CONTAINER:-}" ]]; then
+  if [[ "${1:-}" == "--check" ]]; then
+    echo "gen-proto: --check needs git and runs on the host: scripts/gen-proto.sh --check" >&2
+    exit 2
+  fi
   run=()
 else
   run=("$root/scripts/dev.sh")

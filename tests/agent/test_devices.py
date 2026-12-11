@@ -181,3 +181,14 @@ def test_task_without_device_type_is_refused() -> None:
     task = fixture_task(device_type=registry_pb2.DEVICE_TYPE_UNSPECIFIED)
 
     assert task_device_refusal(task, capabilities()) == "DEVICE_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("device_id", ["", "cuda:7", "cpu"])
+def test_a_cuda_task_must_name_a_probed_usable_device(device_id: str) -> None:
+    node = capabilities(CUDA_POLICY, [cpu(), cuda(0)], vram_bytes=4 * GIB)
+    task = fixture_task(
+        device_type=registry_pb2.DEVICE_TYPE_CUDA, device_id=device_id, vram_bytes=2 * GIB
+    )
+
+    assert task_device_refusal(task, node) == "DEVICE_UNAVAILABLE"
+    assert task_device_refusal(CUDA_TASK, node) is None

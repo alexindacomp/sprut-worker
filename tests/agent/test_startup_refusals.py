@@ -77,15 +77,20 @@ def test_bad_node_identity_stops_the_agent_before_any_connection(
     ca = TestCa()
     _write(tmp_path, ca, make(ca))
     connections: list[object] = []
+    canary: list[object] = []
 
     async def main() -> BaseException | None:
+        accepted = asyncio.Event()
+
         async def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             connections.append(writer.get_extra_info("peername"))
+            accepted.set()
             writer.close()
 
         listener = await asyncio.start_server(accept, "127.0.0.1", 0)
         port = listener.sockets[0].getsockname()[1]
         config = parse_config(_document(tmp_path, f"127.0.0.1:{port}"))
+        refusal: BaseException | None = None
         try:
             await run_agent(
                 config,
@@ -96,16 +101,27 @@ def test_bad_node_identity_stops_the_agent_before_any_connection(
                 stop=asyncio.Event(),
             )
         except IdentityError as exc:
-            return exc
+            refusal = exc
+        try:
+            # #4 QR-3: a canary connection after the refusal. The listener accepts in
+            # arrival order, so once the canary is recorded every earlier connection
+            # (one the agent might have opened) has been recorded as well.
+            _, writer = await asyncio.open_connection("127.0.0.1", port)
+            canary.append(writer.get_extra_info("sockname"))
+            await asyncio.wait_for(accepted.wait(), 10)
+            while canary[0] not in connections:
+                accepted.clear()
+                await asyncio.wait_for(accepted.wait(), 10)
+            writer.close()
         finally:
             listener.close()
             await listener.wait_closed()
-        return None
+        return refusal
 
     refusal = asyncio.run(main())
 
     assert isinstance(refusal, IdentityError)
-    assert connections == []
+    assert connections == canary  # the canary only: the agent never connected
     # Nothing was recorded either.
     assert list((tmp_path / "state").iterdir()) == []
 

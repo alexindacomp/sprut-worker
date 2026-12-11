@@ -10,6 +10,9 @@
 
 [project]
 name = "sprut-worker"
+# Placeholder required by [project]; never used (the project is not built or
+# installed). The worker's version is the image build's VERSION (Dockerfile
+# ARG, written to src/sprut_worker/_version.py; unbuilt default 0.0.0-dev).
 version = "0.0.0"
 description = "Sprut worker image: node agent/supervisor and adapters"
 readme = "README.md"

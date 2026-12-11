@@ -19,6 +19,7 @@ memory and the route to the peer network (the dev container has neither).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.metadata
 import ipaddress
 import json
@@ -39,7 +40,7 @@ from cryptography import x509
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 from sprut.v1 import registry_pb2, registry_pb2_grpc
-from sprut_worker.agent.app import run_agent
+from sprut_worker.agent.app import TEST_MODE_ENV, run_agent
 from sprut_worker.agent.config import parse_config
 from sprut_worker.agent.preflight import AgentPreflight, MemoryState
 from sprut_worker.agent.rpc import RegistryClient
@@ -120,6 +121,12 @@ def _stop(process: subprocess.Popen[bytes]) -> int:
             process.kill()
             process.wait(timeout=5)
     return process.returncode
+
+
+@pytest.fixture(autouse=True)
+def _test_harness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The agent configurations here use test_mode: the harness opts in (#4 CR-3)."""
+    monkeypatch.setenv(TEST_MODE_ENV, "1")
 
 
 @pytest.fixture
@@ -206,6 +213,10 @@ class Trace:
 
     def responses(self, method: str) -> list[Any]:
         return [r for m, r in self.results if m == method and not isinstance(r, Exception)]
+
+    def in_flight(self, method: str) -> int:
+        """Calls of ``method`` started and not answered yet."""
+        return self.started.count(method) - sum(1 for m, _ in self.results if m == method)
 
 
 _METHODS: Final = (
@@ -321,7 +332,13 @@ def test_register_preflight_heartbeats_poll_drain_and_leave(
                 coordinator.log,
             )
             assert not agent.done(), agent.result()
+            # #4 QR-4: the poll is held by the coordinator (no command queued): it stays
+            # unanswered while the node is listed live, well within command_poll_hold_ms.
+            held = [trace.in_flight("poll_commands")]
             live = await _list_nodes(coordinator)
+            held.append(trace.in_flight("poll_commands"))
+            assert held == [1, 1], trace.results
+            assert trace.responses("poll_commands") == []
             stop.set()
             outcome = await asyncio.wait_for(agent, STEP_DEADLINE_S)
             left = await _list_nodes(coordinator)
@@ -329,6 +346,8 @@ def test_register_preflight_heartbeats_poll_drain_and_leave(
             stop.set()
             if not agent.done():
                 agent.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await agent
         return outcome, live, left
 
     outcome, live, left = asyncio.run(main())

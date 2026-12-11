@@ -11,15 +11,18 @@ agent's subset and agent_attempt_actions):
 - ``AttemptRun``: one trainer child in its own process group. STARTED when
   it reports ``joined``; stall detection on its ``progress`` (no completed
   operation for collective_ms + trainer_stall_grace_ms: COLLECTIVE_TIMEOUT;
-  no ``joined`` within store_connect_ms + process_group_init_ms + the grace:
-  RENDEZVOUS_TIMEOUT); the moment of detection reports FAILED and starts the
-  watchdog: SIGTERM to the process group, SIGKILL after half of
-  watchdog_kill_ms, gone within watchdog_kill_ms (T23). An abort kills the
-  same way and reports nothing itself.
+  no ``joined`` within TRAINER_STARTUP_GRACE_MS + store_connect_ms +
+  process_group_init_ms + the stall grace: RENDEZVOUS_TIMEOUT); the moment of
+  detection reports FAILED and starts the watchdog: SIGTERM to the process
+  group, SIGKILL after half of watchdog_kill_ms, gone within watchdog_kill_ms
+  (T23). An abort kills the same way, reports nothing itself and returns only
+  when the trainer is gone, also when its caller is cancelled meanwhile.
 
-The trainer sets PR_SET_PDEATHSIG itself (sprut_worker.trainer.host), so it
-never outlives the agent; the agent never adopts a trainer of an earlier
-agent process.
+The trainer sets PR_SET_PDEATHSIG itself (sprut_worker.trainer.host) and
+checks that its parent is still the agent (AGENT_PID_ENV), so it never
+outlives the agent; the agent never adopts a trainer of an earlier agent
+process. The trainer starts no processes of its own (torch and Gloo use
+threads), so its process group ends with it.
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ import signal
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Final, Protocol
 
 from sprut_worker.agent.collective_contract import (
@@ -49,6 +53,7 @@ from sprut_worker.benchmark.protocol import ProtocolError
 from sprut_worker.trainer.checks import smoke_result_verdict
 from sprut_worker.trainer.contract import TRAINER_STALL_GRACE_MS
 from sprut_worker.trainer.protocol import (
+    AGENT_PID_ENV,
     MAX_EVENT_BYTES,
     Event,
     EventKind,
@@ -65,6 +70,12 @@ _LOG = logging.getLogger("sprut_worker.agent")
 STDERR_TAIL_BYTES: Final = 8192
 # Ended attempts the book remembers (the oldest ended ones are forgotten first).
 MAX_REMEMBERED_ATTEMPTS: Final = 1024
+# Startup grace of the join deadline (#8 CR-6): the trainer's own phase timers start only
+# after its interpreter started and imported torch (3-10 s cold); the agent's backstop
+# for ``joined`` adds this to store_connect_ms + process_group_init_ms.
+TRAINER_STARTUP_GRACE_MS: Final = 30000
+# The spec write to the trainer's stdin (at most MAX_SPEC_BYTES) ends within this (#8 SEC-8).
+SPEC_WRITE_TIMEOUT_S: Final = 10.0
 
 type Sleep = Callable[[float], Awaitable[None]]
 type Monotonic = Callable[[], float]
@@ -82,6 +93,9 @@ class AgentView:
     allowed_prefixes: tuple[IpNetwork, ...]
     # (attempt_id, attempt_number) of the earlier attempts of the plan's run.
     previous_attempts: tuple[tuple[str, int], ...] = ()
+    # (advertised ip, port) of the own tcpstore endpoint; None only where it is not known
+    # (the agent_cases vectors carry no own endpoint; the agent always passes its plan's).
+    tcpstore: tuple[str, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -109,11 +123,15 @@ def _own_rules(plan: Mapping[str, Any], view: AgentView) -> list[str]:
     ):
         failed.append("network_plan_mismatch")
     ip = canonical_ip(plan["rendezvous_ip"])
+    own_rank = next((m["rank"] for m in members if m["node_id"] == view.node_id), None)
+    rendezvous = (plan["rendezvous_ip"], plan["rendezvous_port"])
     if (
         ip is None
         or address_class(ip) != PRIVATE_CLASS
         or not MIN_PORT <= plan["rendezvous_port"] <= 65535
         or not inside(ip, view.allowed_prefixes)
+        # Rank 0 hosts the TCPStore on its own tcpstore endpoint and nowhere else (#8 SEC-3).
+        or (own_rank == 0 and view.tcpstore is not None and rendezvous != view.tcpstore)
     ):
         failed.append("rendezvous_not_allowed")
     return failed
@@ -167,16 +185,25 @@ class AttemptState(StrEnum):
 @dataclass
 class AttemptRecord:
     attempt_id: str
+    # The plan digest the agent received for the attempt (PrepareAttempt Command.digest or
+    # StartAttempt.plan_digest); None: only an AbortAttempt (docs/collectives.md 7.1).
     digest: str | None
     state: AttemptState
     run_id: str = ""
     attempt_number: int = 0
+    # Only while PREPARED or RUNNING: an ENDED record keeps no plan (#8 SEC-5).
     plan: Mapping[str, Any] | None = None
     prepare_request_id: str = ""
 
 
 class AttemptBook:
-    """The attempts this agent process knows, and the action for each event."""
+    """The attempts this agent process knows, and the action for each event.
+
+    At most ``capacity`` ended attempts are remembered (each without its
+    plan); an attempt_id forgotten after that is no longer refused here. The
+    coordinator enforces attempt_id uniqueness beyond it: it never reuses an
+    attempt_id (docs/collectives.md 7.2, Retry).
+    """
 
     def __init__(self, capacity: int = MAX_REMEMBERED_ATTEMPTS) -> None:
         self._records: dict[str, AttemptRecord] = {}
@@ -195,6 +222,11 @@ class AttemptBook:
             for r in self._records.values()
             if r.run_id == run_id and r.attempt_number
         )
+
+    @staticmethod
+    def _end(record: AttemptRecord) -> None:
+        record.state = AttemptState.ENDED
+        record.plan = None
 
     def _remember(self, record: AttemptRecord) -> None:
         self._records[record.attempt_id] = record
@@ -220,7 +252,7 @@ class AttemptBook:
             )
             return action, None
         record = AttemptRecord(
-            attempt_id, digest, AttemptState.ENDED, run_id, attempt_number, plan, request_id
+            attempt_id, digest, AttemptState.ENDED, run_id, attempt_number, None, request_id
         )
         if self.active() is not None:
             self._remember(record)
@@ -230,6 +262,7 @@ class AttemptBook:
             self._remember(record)
             return AttemptAction.REJECT_INVALID, violation
         record.state = AttemptState.PREPARED
+        record.plan = plan
         self._remember(record)
         return AttemptAction.PREPARE, None
 
@@ -245,7 +278,7 @@ class AttemptBook:
     def abort(self, attempt_id: str) -> AttemptAction:
         record = self._records.get(attempt_id)
         if record is not None and record.state != AttemptState.ENDED:
-            record.state = AttemptState.ENDED
+            self._end(record)
             return AttemptAction.ABORT
         if record is None:
             # An aborted attempt_id is never prepared later.
@@ -256,18 +289,28 @@ class AttemptBook:
         """The trainer failed (or ended): FAIL once for a running attempt, IGNORE otherwise."""
         record = self._records.get(attempt_id)
         if record is not None and record.state == AttemptState.RUNNING:
-            record.state = AttemptState.ENDED
+            self._end(record)
             return AttemptAction.FAIL
         return AttemptAction.IGNORE
 
-    def forget_unknown(self, attempt_id: str) -> None:
-        """Records an attempt of an earlier agent process as ended (never adopted)."""
+    def end_prepared(self, attempt_id: str) -> None:
+        """A prepared attempt that will never start (its StartAttempt was refused)."""
+        record = self._records.get(attempt_id)
+        if record is not None and record.state == AttemptState.PREPARED:
+            self._end(record)
+
+    def forget_unknown(self, attempt_id: str, digest: str | None = None) -> None:
+        """Records an attempt this process does not run as ended (never adopted).
+
+        ``digest`` is the plan digest of the command received for it, so a
+        later ABORTED carries it (an empty digest only after an AbortAttempt).
+        """
         if attempt_id not in self._records:
-            self._remember(AttemptRecord(attempt_id, None, AttemptState.ENDED))
+            self._remember(AttemptRecord(attempt_id, digest, AttemptState.ENDED))
 
     def end_all(self) -> None:
         for record in self._records.values():
-            record.state = AttemptState.ENDED
+            self._end(record)
 
 
 # --- the trainer process ------------------------------------------------------------------------
@@ -336,6 +379,9 @@ class SubprocessTrainer:
 
     def signal_group(self, signum: signal.Signals) -> None:
         # Only while the leader is not reaped: its process group id is still ours then.
+        # Not race-free: the child watcher may reap the leader between this check and
+        # killpg, and the pid could then in theory name another group (no pidfd here).
+        # The trainer has no child processes, so nothing of its group outlives the leader.
         if self._process.returncode is None:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(self._process.pid, signum)
@@ -382,9 +428,18 @@ class SubprocessLauncher:
         )
         trainer = SubprocessTrainer(process)
         if process.stdin is not None:
-            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                process.stdin.write(spec.to_bytes())
-                await process.stdin.drain()
+            try:
+                async with asyncio.timeout(SPEC_WRITE_TIMEOUT_S):
+                    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                        process.stdin.write(spec.to_bytes())
+                        await process.stdin.drain()
+            except TimeoutError:
+                # A trainer that does not read its spec is not started: gone before the
+                # failure is reported (TimeoutError is the caller's OSError).
+                process.stdin.close()
+                trainer.signal_group(signal.SIGKILL)
+                await trainer.wait()
+                raise
             process.stdin.close()
         return trainer
 
@@ -421,6 +476,29 @@ async def wait_first(awaitable: asyncio.Future[Any], seconds: float, sleep: Slee
     return awaitable.done()
 
 
+def cgroup_oom_kills(
+    proc: Path = Path("/proc"), cgroup_root: Path = Path("/sys/fs/cgroup")
+) -> int | None:
+    """``oom_kill`` of memory.events of this process's cgroup (v2); None if not readable.
+
+    memory.events counts the cgroup and its descendants; the agent and the
+    trainer share the container's cgroup.
+    """
+    try:
+        lines = (proc / "self" / "cgroup").read_text(encoding="ascii").splitlines()
+        relative = next((line[3:] for line in lines if line.startswith("0::")), None)
+        if relative is None:
+            return None  # cgroup v1: no memory.events
+        events = (cgroup_root / relative.lstrip("/") / "memory.events").read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError):
+        return None
+    for line in events.splitlines():
+        name, _, value = line.partition(" ")
+        if name == "oom_kill" and value.strip().isdigit():
+            return int(value.strip())
+    return None
+
+
 @dataclass
 class AttemptRun:
     """Watches one trainer: STARTED on ``joined``, the end on its last line, stalls, the kill."""
@@ -432,33 +510,41 @@ class AttemptRun:
     on_started: Callable[[], None]
     on_end: Callable[[AttemptEnd], None]
     stall_grace_ms: int = TRAINER_STALL_GRACE_MS
+    startup_grace_ms: int = TRAINER_STARTUP_GRACE_MS
     log: logging.Logger = _LOG
+    # The cgroup's OOM kill counter (cgroup_oom_kills), read at start and at the exit.
+    oom_kills: Callable[[], int | None] = cgroup_oom_kills
     # The last completed sequence number the trainer reported.
     last_seq: int = field(default=0, init=False)
     detected_at: float | None = field(default=None, init=False)
     gone_at: float | None = field(default=None, init=False)
     signals: list[tuple[signal.Signals, float]] = field(default_factory=list, init=False)
     _task: asyncio.Task[None] | None = field(default=None, init=False)
-    _ending: bool = field(default=False, init=False)
+    _killer: asyncio.Task[None] | None = field(default=None, init=False)
     _waiter: asyncio.Future[int] | None = field(default=None, init=False)
+    _oom_baseline: int | None = field(default=None, init=False)
 
     def start(self) -> None:
+        self._oom_baseline = self.oom_kills()
         self._task = asyncio.create_task(self._watch(), name="sprut-attempt")
 
     async def done(self) -> None:
         if self._task is not None:
             await asyncio.gather(self._task, return_exceptions=True)
+        if self._killer is not None:
+            await asyncio.gather(self._killer, return_exceptions=True)
 
     async def abort(self) -> None:
-        """Kills the trainer's process group within watchdog_kill_ms; reports nothing."""
-        if self._ending:
-            await self.done()  # the watchdog already runs after a detection
-            return
-        self._ending = True
-        if self._task is not None and not self._task.done():
+        """Kills the trainer's process group within watchdog_kill_ms; reports nothing.
+
+        Returns only when the trainer is gone (reaped), also after a detection
+        (the watchdog already runs then) and when the caller is cancelled
+        meanwhile (#8 CR-4): ABORTED is reported only after this.
+        """
+        if self._killer is None and self._task is not None and not self._task.done():
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
-        await self._kill(self.monotonic())
+        await self._finish_kill(self.monotonic())
 
     def _stall_s(self) -> float:
         return (self.plan.timeouts.collective_ms + self.stall_grace_ms) / 1000
@@ -466,14 +552,38 @@ class AttemptRun:
     def _join_s(self) -> float:
         timeouts = self.plan.timeouts
         return (
-            timeouts.store_connect_ms + timeouts.process_group_init_ms + self.stall_grace_ms
+            self.startup_grace_ms
+            + timeouts.store_connect_ms
+            + timeouts.process_group_init_ms
+            + self.stall_grace_ms
         ) / 1000
 
     async def _watch(self) -> None:
         end = await self._observe()
-        self._ending = True
         self.on_end(end)
-        await self._kill(self.detected_at if self.detected_at is not None else self.monotonic())
+        await self._finish_kill(
+            self.detected_at if self.detected_at is not None else self.monotonic()
+        )
+
+    async def _finish_kill(self, detected_at: float) -> None:
+        """Starts the kill once (from ``detected_at``) and waits for it to end.
+
+        The kill runs in its own task that callers only shield: a cancelled
+        caller still waits for it (no trainer survives a cancelled agent), and
+        SIGKILL follows SIGTERM even then.
+        """
+        if self._killer is None:
+            self._killer = asyncio.create_task(self._kill(detected_at), name="sprut-attempt-kill")
+        killer = self._killer
+        cancelled = False
+        while not killer.done():
+            try:
+                await asyncio.shield(killer)
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
+        killer.result()
 
     async def _observe(self) -> AttemptEnd:
         joined = False
@@ -536,10 +646,15 @@ class AttemptRun:
             return self._failed(CollectiveReason.TRAINER_FAILED, last_seq, "output closed")
         code = waiter.result()
         seq = last_seq + 1 if joined else 0
-        if code == -signal.SIGKILL:
-            # A SIGKILL the agent did not send: the kernel's OOM killer (T14 rule).
-            return self._failed(CollectiveReason.MEMORY_BUDGET, seq, "killed by SIGKILL")
+        if code == -signal.SIGKILL and self._oom_killed():
+            # A SIGKILL the agent did not send, with the cgroup's OOM kill counter raised
+            # since the launch: the kernel's OOM killer (MEMORY_BUDGET, #8 CR-3).
+            return self._failed(CollectiveReason.MEMORY_BUDGET, seq, "killed by the OOM killer")
         return self._failed(CollectiveReason.TRAINER_FAILED, seq, f"exited with {code}")
+
+    def _oom_killed(self) -> bool:
+        before, after = self._oom_baseline, self.oom_kills()
+        return before is not None and after is not None and after > before
 
     def _wait_task(self) -> asyncio.Future[int]:
         if self._waiter is None:
@@ -555,14 +670,7 @@ class AttemptRun:
             term_until = detected_at + watchdog_s / 2
             if not await wait_first(waiter, term_until - self.monotonic(), self.sleep):
                 self._signal(signal.SIGKILL)
-        cancelled = False
-        while True:
-            try:
-                await asyncio.shield(waiter)
-                break
-            except asyncio.CancelledError:
-                # The kill always completes: no trainer survives a cancelled agent.
-                cancelled = True
+        await waiter
         self.gone_at = self.monotonic()
         if self.gone_at - detected_at > watchdog_s:
             self.log.error(
@@ -575,8 +683,6 @@ class AttemptRun:
                 "trainer stderr",
                 extra={"fields": {"tail": tail[-2048:].decode("utf-8", "replace")}},
             )
-        if cancelled:
-            raise asyncio.CancelledError
 
     def _signal(self, signum: signal.Signals) -> None:
         self.signals.append((signum, self.monotonic()))
@@ -587,12 +693,19 @@ class AttemptRun:
 
 
 def trainer_environment(
-    base: Mapping[str, str], rank: int, world_size: int, plan: TrainerPlan, interface: str
+    base: Mapping[str, str],
+    rank: int,
+    world_size: int,
+    plan: TrainerPlan,
+    interface: str,
+    agent_pid: int | None = None,
 ) -> dict[str, str]:
-    """The trainer's whole environment: the base allowlist plus rank, rendezvous and interface."""
+    """The trainer's whole environment: the base allowlist plus rank, rendezvous, interface
+    and the agent's pid (default: this process), which the trainer compares with its parent."""
     env = dict(base)
     env.update(
         {
+            AGENT_PID_ENV: str(os.getpid() if agent_pid is None else agent_pid),
             "RANK": str(rank),
             "WORLD_SIZE": str(world_size),
             "MASTER_ADDR": plan.rendezvous_ip,

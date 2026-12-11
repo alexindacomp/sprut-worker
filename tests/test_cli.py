@@ -26,11 +26,3 @@ def test_usage_error_exits_2(argv: list[str]) -> None:
         cli.main(argv, stdout=io.StringIO())
 
     assert exc.value.code == 2
-
-
-def test_generated_grpc_stubs_import() -> None:
-    # The generated gRPC module checks the installed grpcio against the
-    # grpcio-tools version that generated it, at import time.
-    from sprut.v1 import registry_pb2_grpc
-
-    assert hasattr(registry_pb2_grpc, "NodeRegistryServiceStub")

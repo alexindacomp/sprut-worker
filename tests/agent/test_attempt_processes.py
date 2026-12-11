@@ -44,6 +44,11 @@ TIMEOUTS = {
     "watchdog_kill_ms": 2000,
 }
 WATCHDOG_S = TIMEOUTS["watchdog_kill_ms"] / 1000
+# Real processes on the real clock: scheduling and reaping on a loaded host may add to the
+# measured kill time. The exact bound (SIGTERM at the detection, SIGKILL at half of
+# watchdog_kill_ms, gone within it) is proven on the manual clock in test_attempts.py
+# (test_stall_after_the_last_progress_is_a_collective_timeout_then_sigterm_then_sigkill).
+LOAD_SLACK_S = 1.0
 TEST_TIMEOUT_S = 150.0
 
 
@@ -125,7 +130,23 @@ def _assert_no_group_left(ranks: Ranks) -> None:
 async def _abort_all(ranks: Ranks) -> float:
     aborted_at = time.monotonic()
     await asyncio.wait_for(asyncio.gather(*(r.abort() for r in ranks.runs)), 30)
+    returned_at = time.monotonic()
+    for run in ranks.runs:
+        # abort() returns only after the trainer is gone (what ABORTED waits for).
+        assert run.gone_at is not None
+        assert aborted_at <= run.gone_at <= returned_at
     return aborted_at
+
+
+def _assert_killed_within_the_watchdog(run: AttemptRun, aborted_at: float) -> None:
+    """SIGTERM first, SIGKILL (if needed) at half of watchdog_kill_ms, gone within it."""
+    assert run.gone_at is not None
+    assert run.signals[0][0] == signal.SIGTERM
+    term_at = run.signals[0][1]
+    if len(run.signals) > 1:
+        assert run.signals[1][0] == signal.SIGKILL
+        assert run.signals[1][1] - term_at <= WATCHDOG_S / 2 + LOAD_SLACK_S
+    assert run.gone_at - aborted_at <= WATCHDOG_S + LOAD_SLACK_S
 
 
 def test_t22_three_ranks_launched_by_the_agent_complete_the_smoke() -> None:
@@ -148,7 +169,11 @@ def test_t22_three_ranks_launched_by_the_agent_complete_the_smoke() -> None:
 
 
 def _listening(port: int) -> bool:
-    """A TCP socket in LISTEN state on ``port`` (read from /proc, without connecting)."""
+    """A TCP socket in LISTEN state on ``port`` (read from /proc, without connecting).
+
+    Linux only: /proc/net/tcp and /proc/net/tcp6 (state 0A = LISTEN); the worker image
+    and the dev container are Linux.
+    """
     wanted = f":{port:04X}"
     for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
         with contextlib.suppress(FileNotFoundError):
@@ -175,9 +200,7 @@ def test_abort_during_the_rendezvous_ends_the_trainer_and_leaves_no_store_listen
     run = ranks.runs[0]
     assert ranks.ends == [[]]  # an abort reports nothing (the handler reports ABORTED)
     assert ranks.started == [0]
-    assert run.gone_at is not None
-    assert run.gone_at - aborted[0] <= WATCHDOG_S
-    assert run.signals[0][0] == signal.SIGTERM
+    _assert_killed_within_the_watchdog(run, aborted[0])
     _assert_no_group_left(ranks)
     # No listener of the aborted attempt is left (its own store connection may linger in
     # TIME_WAIT, so a plain bind is not the check).
@@ -199,6 +222,5 @@ def test_abort_during_the_collectives_ends_every_rank_within_the_watchdog() -> N
     assert ranks.ends == [[], []]
     assert ranks.started == [1, 1]
     for run in ranks.runs:
-        assert run.gone_at is not None
-        assert run.gone_at - aborted[0] <= WATCHDOG_S
+        _assert_killed_within_the_watchdog(run, aborted[0])
     _assert_no_group_left(ranks)

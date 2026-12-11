@@ -198,3 +198,12 @@ def test_without_torch_gloo_is_not_evaluated() -> None:
 def test_main_refuses_unknown_commands(capsys: pytest.CaptureFixture[str]) -> None:
     assert child.main(["measure"]) == EXIT_USAGE
     assert "usage" in capsys.readouterr().err
+
+
+def test_the_benchmark_child_asks_to_be_the_first_oom_victim(tmp_path: Path) -> None:
+    adj = tmp_path / "oom_score_adj"
+    adj.write_text("0\n", encoding="ascii")
+
+    assert child.prefer_oom_kill(str(adj))
+
+    assert adj.read_text(encoding="ascii").strip() == "1000"

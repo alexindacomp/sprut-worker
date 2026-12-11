@@ -1,11 +1,13 @@
-"""The agent's S2 commands end to end on fakes: reports, dedup, launch, abort (docs 4, 7.1, 9)."""
+"""The agent's S2 commands end to end on fakes: reports, dedup, launch, abort (docs 4, 7.1, 9).
+
+The rig and its fakes are in tests/agent/collective_rig.py.
+"""
 
 from __future__ import annotations
 
 import asyncio
-import ipaddress
+import dataclasses
 import signal
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,213 +21,41 @@ from sprut_worker.agent.agent import Agent
 from sprut_worker.agent.canonical_json import object_hash
 from sprut_worker.agent.collective_contract import CollectiveRpc, message_violation
 from sprut_worker.agent.collectives import CollectiveHandler, smoke_message
-from sprut_worker.agent.commands import CommandGate, CommandLedger, Decision
-from sprut_worker.agent.json_form import fill_message, message_document
-from sprut_worker.agent.network import (
-    NetworkSettings,
-    OwnPlan,
-    Prober,
-    ProbeResponders,
-    build_network_plan,
-)
+from sprut_worker.agent.commands import CommandLedger
+from sprut_worker.agent.network import Prober, ProbeResponders
 from sprut_worker.agent.rpc import CoordinatorUnreachable, RpcError
 from sprut_worker.trainer.contract import ReasonCode
 from sprut_worker.trainer.protocol import (
     CollectiveLatency,
     SmokeResult,
-    TrainerSpec,
     WireCounter,
     WireSource,
     completed,
     failed,
     joined,
 )
+from tests.agent.collective_rig import (
+    ATTEMPT,
+    BOOT,
+    ME,
+    OWN,
+    PEER,
+    FakeLauncher,
+    FakeService,
+    FixedPlan,
+    Rig,
+    abort,
+    attempt_plan,
+    command,
+    passing_smoke,
+    plan_digest,
+    prepare,
+    probe_document,
+    run_rig,
+    start,
+)
 from tests.agent.manual_clock import ManualClock, settle
 from tests.agent.test_agent import AllPass, FakeClock, FakeRegistry, Handler, polled
-from tests.agent.test_attempts import FakeTrainer
-from tests.agent.test_attempts import _smoke as passing_smoke
-from tests.agent.test_network import FakeSystem
-from tests.trainer.launcher import node_id, plan_json
-
-ME = node_id(0)
-PEER = node_id(1)
-BOOT = "b1111111-1111-4111-8111-111111111111"
-SETTINGS = NetworkSettings(ipaddress.ip_network("192.168.1.0/24"), 29500, 40000)
-ATTEMPT = "a1000000-0000-4000-8000-000000000001"
-RUN = "a0000000-0000-4000-8000-000000000001"
-
-
-def _own_plan(node: str = ME) -> collective_pb2.NetworkPlan:
-    plan = build_network_plan(
-        node_id=node,
-        boot_id=BOOT,
-        engine_backend="docker_engine",
-        settings=SETTINGS,
-        control=("192.168.1.5", 7443),
-        system=FakeSystem(),
-    )
-    assert isinstance(plan, collective_pb2.NetworkPlan)
-    return plan
-
-
-OWN = _own_plan()
-OWN_HASH = OwnPlan.from_plan(OWN).plan_hash
-
-
-def attempt_plan(attempt_id: str = ATTEMPT, number: int = 1) -> dict[str, Any]:
-    plan = plan_json(2, 29500, attempt_id=attempt_id)
-    plan["attempt_number"] = number
-    plan["rendezvous_ip"] = "192.168.1.12"
-    plan["members"][0]["network_plan_hash"] = OWN_HASH
-    return plan
-
-
-def _message(document: Mapping[str, Any], cls: type[Message]) -> Message:
-    message = cls()
-    fill_message(document, message)
-    return message
-
-
-def command(request_id: str, payload: str, document: Mapping[str, Any], digest: str = "") -> Any:
-    kinds = {
-        "network_probe": ("network_probe", collective_pb2.NetworkProbe),
-        "prepare_attempt": ("attempt_plan", collective_pb2.AttemptPlan),
-        "start_attempt": ("start_attempt", collective_pb2.StartAttempt),
-        "abort_attempt": ("abort_attempt", collective_pb2.AbortAttempt),
-    }
-    kind, cls = kinds[payload]
-    message = _message(document, cls)
-    real = object_hash(message_document(message, kind), kind)
-    cmd = registry_pb2.Command(request_id=request_id, digest=digest or real)
-    getattr(cmd, payload).CopyFrom(message)
-    return cmd
-
-
-def prepare(request_id: str = "prep-1", **plan: Any) -> Any:
-    return command(request_id, "prepare_attempt", attempt_plan(**plan))
-
-
-def start(request_id: str = "start-1", attempt_id: str = ATTEMPT, digest: str = "") -> Any:
-    plan_digest = digest or object_hash(attempt_plan(attempt_id), "attempt_plan")
-    document = {"run_id": RUN, "attempt_id": attempt_id, "plan_digest": plan_digest}
-    return command(request_id, "start_attempt", document)
-
-
-def abort(request_id: str = "abort-1", attempt_id: str = ATTEMPT) -> Any:
-    document = {"run_id": RUN, "attempt_id": attempt_id, "reason_code": "PEER_UNREACHABLE"}
-    return command(request_id, "abort_attempt", document)
-
-
-@dataclass
-class FakeService:
-    unreachable: int = 0
-    calls: list[Message] = field(default_factory=list)
-
-    def _maybe_fail(self, rpc: CollectiveRpc) -> None:
-        if self.unreachable:
-            self.unreachable -= 1
-            raise CoordinatorUnreachable(rpc)
-
-    async def report_network_plan(self, request: Any) -> Any:
-        self.calls.append(request)
-        return collective_pb2.ReportNetworkPlanResponse(state="PROPOSED", plan_hash=OWN_HASH)
-
-    async def report_network_probe(self, request: Any) -> Any:
-        self.calls.append(request)
-        self._maybe_fail(CollectiveRpc.REPORT_NETWORK_PROBE)
-        return collective_pb2.ReportNetworkProbeResponse(
-            outcome=collective_pb2.COLLECTIVE_REPORT_OUTCOME_RECORDED
-        )
-
-    async def report_attempt(self, request: Any) -> Any:
-        self.calls.append(request)
-        self._maybe_fail(CollectiveRpc.REPORT_ATTEMPT)
-        return collective_pb2.ReportAttemptResponse(
-            outcome=collective_pb2.COLLECTIVE_REPORT_OUTCOME_RECORDED
-        )
-
-    def attempts(self) -> list[tuple[str, str, str]]:
-        """(request_id, status, reason_code) of every ReportAttempt call."""
-        return [
-            (
-                c.request_id,
-                collective_pb2.AttemptReportStatus.Name(c.status).removeprefix(
-                    "ATTEMPT_REPORT_STATUS_"
-                ),
-                c.reason_code,
-            )
-            for c in self.calls
-            if isinstance(c, collective_pb2.ReportAttemptRequest)
-        ]
-
-
-class FixedPlan:
-    def __init__(self, plan: collective_pb2.NetworkPlan | None = OWN) -> None:
-        self.plan = plan
-
-    async def detect(self) -> collective_pb2.NetworkPlan | None:
-        return self.plan
-
-
-@dataclass
-class FakeLauncher:
-    clock: ManualClock
-    launched: list[tuple[TrainerSpec, dict[str, str]]] = field(default_factory=list)
-    trainers: list[FakeTrainer] = field(default_factory=list)
-
-    async def launch(self, spec: TrainerSpec, env: Mapping[str, str]) -> FakeTrainer:
-        self.launched.append((spec, dict(env)))
-        trainer = FakeTrainer(self.clock)
-        self.trainers.append(trainer)
-        return trainer
-
-
-@dataclass
-class Rig:
-    clock: ManualClock
-    service: FakeService
-    launcher: FakeLauncher
-    handler: CollectiveHandler
-    gate: CommandGate
-
-    async def deliver(self, cmd: registry_pb2.Command) -> bool:
-        decision: Decision = self.gate.accept(cmd)
-        return await self.handler.handle(decision)
-
-
-def run_rig(
-    tmp_path: Path,
-    script: Callable[[Rig], Any],
-    unreachable: int = 0,
-    service: FakeService | None = None,
-) -> Rig:
-    async def main() -> Rig:
-        clock = ManualClock()
-        fake = FakeService() if service is None else service
-        launcher = FakeLauncher(clock)
-        handler = CollectiveHandler(
-            service=fake,
-            node_id=ME,
-            boot_id=BOOT,
-            plan_source=FixedPlan(),
-            responders=ProbeResponders(ME, monotonic=clock.monotonic, sleep=clock.sleep),
-            prober=Prober(monotonic=clock.monotonic, sleep=clock.sleep),
-            launcher=launcher,
-            trainer_env={"PATH": "/usr/bin"},
-            monotonic=clock.monotonic,
-            sleep=clock.sleep,
-        )
-        ledger = CommandLedger(tmp_path / "commands.json", BOOT)
-        ledger.load()
-        rig = Rig(clock, fake, launcher, handler, CommandGate(ledger, ME, BOOT))
-        await handler.report_plan(force=True)
-        fake.unreachable = unreachable
-        await asyncio.wait_for(script(rig), 10)
-        await settle()
-        await handler.release()
-        return rig
-
-    return asyncio.run(main())
 
 
 def test_prepare_start_joined_failed_reports_in_order(tmp_path: Path) -> None:
@@ -368,7 +198,7 @@ def test_an_undelivered_report_is_sent_again_on_redelivery(tmp_path: Path) -> No
 def test_a_redelivered_attempt_of_an_earlier_agent_process_is_failed(tmp_path: Path) -> None:
     async def script(rig: Rig) -> None:
         # The ledger of this boot knows the request_id; this process never saw the attempt.
-        rig.gate._ledger.decide("start-1", start().digest, None)
+        rig.ledger.decide("start-1", start().digest, None)
         assert await rig.deliver(start())
 
     rig = run_rig(tmp_path, script)
@@ -377,29 +207,12 @@ def test_a_redelivered_attempt_of_an_earlier_agent_process_is_failed(tmp_path: P
     assert rig.launcher.launched == []
 
 
-def _probe(members: list[str], ip: str = "192.168.1.12", **timing: int) -> dict[str, Any]:
-    targets = [
-        {"node_id": m, "purpose": p, "ip": ip, "port": 29500 if p == "tcpstore" else 40000}
-        for m in members
-        if m != ME
-        for p in ("tcpstore", "gloo")
-    ]
-    return {
-        "round_id": "c0000000-0000-4000-8000-000000000001",
-        "members": members,
-        "targets": targets,
-        "probe_timeout_ms": timing.get("probe_timeout_ms", 2000),
-        "probe_window_ms": 30000,
-        "listen_ms": 55000,
-    }
-
-
 @pytest.mark.parametrize(
     ("probe", "digest", "reason"),
     [
-        (_probe([ME, PEER], probe_timeout_ms=1000), "", "NETWORK_PROBE_INVALID"),
-        (_probe([ME, PEER], ip="10.1.1.1"), "", "NETWORK_PROBE_INVALID"),
-        (_probe([ME, PEER]), "0" * 64, "INTEGRITY_MISMATCH"),
+        (probe_document([ME, PEER], probe_timeout_ms=1000), "", "NETWORK_PROBE_INVALID"),
+        (probe_document([ME, PEER], ip="10.1.1.1"), "", "NETWORK_PROBE_INVALID"),
+        (probe_document([ME, PEER]), "0" * 64, "INTEGRITY_MISMATCH"),
     ],
 )
 def test_a_refused_probe_reports_its_reason_without_results_or_listening(
@@ -407,7 +220,7 @@ def test_a_refused_probe_reports_its_reason_without_results_or_listening(
 ) -> None:
     async def script(rig: Rig) -> None:
         assert await rig.deliver(command("probe-1", "network_probe", probe, digest))
-        assert rig.handler._responders.window is None
+        assert rig.responders.window is None
 
     rig = run_rig(tmp_path, script)
 
@@ -489,6 +302,7 @@ def test_agent_reports_the_plan_and_routes_attempt_commands(tmp_path: Path) -> N
 # --- the reports of one attempt stay in order (CR-1) ---------------------------------------------
 
 STARTED = collective_pb2.ATTEMPT_REPORT_STATUS_STARTED
+COMPLETED = collective_pb2.ATTEMPT_REPORT_STATUS_COMPLETED
 
 
 @dataclass
@@ -602,3 +416,494 @@ def test_a_rejected_started_does_not_hold_back_the_failure(tmp_path: Path) -> No
 
     assert service.delivered == ["PREPARED", "FAILED"]
     assert rig.handler.undelivered("start-1") == ()
+
+
+# --- sprut-contracts 0.10.1: digests, delivery, redelivery (#9, #8 CR-2) -------------------------
+
+
+def _reports(service: FakeService) -> list[tuple[str, str, str]]:
+    """(request_id, status, plan_digest) of every ReportAttempt call."""
+    return [
+        (c.request_id, collective_pb2.AttemptReportStatus.Name(c.status)[22:], c.plan_digest)
+        for c in service.calls
+        if isinstance(c, collective_pb2.ReportAttemptRequest)
+    ]
+
+
+def test_every_report_carries_the_plan_digest_the_agent_received(tmp_path: Path) -> None:
+    unknown = "a1000000-0000-4000-8000-00000000000f"
+    never = "a1000000-0000-4000-8000-00000000000e"
+
+    async def script(rig: Rig) -> None:
+        await rig.deliver(prepare())
+        await rig.deliver(start())
+        rig.launcher.trainers[0].send(joined(), completed(passing_smoke()))
+        await settle()
+        await rig.deliver(start("start-x", unknown))  # FAILED STALE_ATTEMPT
+        await rig.deliver(abort("abort-x", unknown))  # the StartAttempt's digest
+        await rig.deliver(abort("abort-y", never))  # no PrepareAttempt or StartAttempt: empty
+
+    rig = run_rig(tmp_path, script)
+
+    digest = object_hash(attempt_plan(), "attempt_plan")
+    unknown_digest = object_hash(attempt_plan(unknown), "attempt_plan")
+    assert _reports(rig.service) == [
+        ("prep-1", "PREPARED", digest),
+        ("start-1", "STARTED", digest),
+        ("start-1", "COMPLETED", digest),
+        ("start-x", "FAILED", unknown_digest),
+        ("abort-x", "ABORTED", unknown_digest),
+        ("abort-y", "ABORTED", ""),
+    ]
+
+
+def test_rejections_and_integrity_failures_carry_the_received_digest(tmp_path: Path) -> None:
+    second = "a1000000-0000-4000-8000-000000000002"
+
+    async def script(rig: Rig) -> None:
+        await rig.deliver(command("prep-1", "prepare_attempt", attempt_plan(), digest="0" * 64))
+        await rig.deliver(abort("abort-1"))  # refused PrepareAttempt: its digest, never empty
+        await rig.deliver(prepare("prep-2", attempt_id=second, number=2))
+        await rig.deliver(start("start-2", second, digest="1" * 64))  # not the prepared plan
+
+    rig = run_rig(tmp_path, script)
+
+    second_digest = object_hash(attempt_plan(second, 2), "attempt_plan")
+    assert _reports(rig.service) == [
+        ("prep-1", "REJECTED", "0" * 64),
+        ("abort-1", "ABORTED", "0" * 64),
+        ("prep-2", "PREPARED", second_digest),
+        ("start-2", "FAILED", "1" * 64),
+    ]
+
+
+def test_an_undelivered_final_report_is_retried_without_a_redelivery(tmp_path: Path) -> None:
+    # StartAttempt is redelivered only until STARTED is recorded (docs 7.2), so COMPLETED is
+    # retried with backoff by the agent itself (#8 CR-2).
+    service = OrderedService(down={COMPLETED})
+
+    async def script(rig: Rig) -> None:
+        await rig.deliver(prepare())
+        await rig.deliver(start())
+        rig.launcher.trainers[0].send(joined(), completed(passing_smoke()))
+        await settle()
+        assert service.delivered == ["PREPARED", "STARTED"]
+        await rig.clock.advance(1.0)
+        await settle()
+        assert _sent(service).count(COMPLETED) == 2  # tried again after the first backoff
+        service.down.clear()
+        await rig.clock.advance(2.0)
+        await settle()
+
+    rig = run_rig(tmp_path, script, service=service)
+
+    assert service.delivered == ["PREPARED", "STARTED", "COMPLETED"]
+    assert rig.handler.undelivered("start-1") == ()
+
+
+def test_an_abort_ends_the_retries_of_the_final_report(tmp_path: Path) -> None:
+    service = OrderedService(down={COMPLETED})
+
+    async def script(rig: Rig) -> None:
+        await rig.deliver(prepare())
+        await rig.deliver(start())
+        rig.launcher.trainers[0].send(joined(), completed(passing_smoke()))
+        await settle()
+        assert await rig.deliver(abort())
+        await rig.clock.advance(60.0)
+        await settle()
+
+    rig = run_rig(tmp_path, script, service=service)
+
+    assert service.delivered == ["PREPARED", "STARTED", "ABORTED"]
+    assert _sent(service).count(COMPLETED) == 1
+    assert rig.handler.undelivered("start-1") == ()
+
+
+def test_a_redelivered_start_is_a_repeat_without_a_new_trainer(tmp_path: Path) -> None:
+    async def script(rig: Rig) -> None:
+        await rig.deliver(prepare())
+        await rig.deliver(start())
+        rig.launcher.trainers[0].send(joined())
+        await settle()
+        assert not await rig.deliver(start())  # delivered again until STARTED was recorded
+        assert not await rig.deliver(prepare())
+
+    rig = run_rig(tmp_path, script)
+
+    assert len(rig.launcher.launched) == 1
+    assert [s for _, s, _ in rig.service.attempts()] == ["PREPARED", "STARTED"]
+
+
+# --- QA of #9: digest and request_id of every status, smoke, abort, redelivery, retries ----------
+
+ABORTED = collective_pb2.ATTEMPT_REPORT_STATUS_ABORTED
+SECOND = "a1000000-0000-4000-8000-000000000002"
+# plan_json's watchdog_kill_ms is 5000: SIGKILL follows SIGTERM after half of it.
+HALF_WATCHDOG_S = 2.5
+
+
+async def _redelivered(rig: Rig, cmd: registry_pb2.Command) -> bool:
+    """Delivers ``cmd`` as the redelivery of a command an earlier agent process received."""
+    rig.ledger.decide(cmd.request_id, cmd.digest, None)  # recorded on this boot's ledger
+    return await rig.deliver(cmd)
+
+
+async def _rejected_invalid(rig: Rig) -> registry_pb2.Command:
+    plan = attempt_plan()
+    plan["rendezvous_ip"] = "10.0.0.1"
+    cmd = command("prep-1", "prepare_attempt", plan)
+    await rig.deliver(cmd)
+    return cmd
+
+
+async def _rejected_conflict(rig: Rig) -> registry_pb2.Command:
+    await rig.deliver(prepare())
+    cmd = prepare("prep-2", attempt_id=SECOND, number=2)
+    await rig.deliver(cmd)
+    return cmd
+
+
+async def _failed_redelivered_prepare(rig: Rig) -> registry_pb2.Command:
+    cmd = prepare()
+    assert await _redelivered(rig, cmd)
+    return cmd
+
+
+async def _failed_redelivered_start(rig: Rig) -> registry_pb2.Command:
+    cmd = start()
+    assert await _redelivered(rig, cmd)
+    return cmd
+
+
+async def _aborted_never_received(rig: Rig) -> registry_pb2.Command:
+    cmd = abort()
+    assert await _redelivered(rig, cmd)
+    return cmd
+
+
+async def _failed_integrity_of_start(rig: Rig) -> registry_pb2.Command:
+    await rig.deliver(prepare())
+    cmd = start()
+    cmd.digest = "0" * 64  # the payload does not match its Command.digest
+    await rig.deliver(cmd)
+    return cmd
+
+
+async def _failed_launch(rig: Rig) -> registry_pb2.Command:
+    async def no_fork(spec: Any, env: Any) -> Any:
+        raise OSError("fork failed")
+
+    rig.launcher.launch = no_fork  # type: ignore[method-assign]
+    await rig.deliver(prepare())
+    cmd = start()
+    await rig.deliver(cmd)
+    return cmd
+
+
+async def _failed_by_the_trainer(rig: Rig) -> registry_pb2.Command:
+    await rig.deliver(prepare())
+    cmd = start()
+    await rig.deliver(cmd)
+    rig.launcher.trainers[0].send(joined(), failed(ReasonCode.PEER_UNREACHABLE, 9, "reset"))
+    await settle()
+    return cmd
+
+
+async def _aborted_running(rig: Rig) -> registry_pb2.Command:
+    await rig.deliver(prepare())
+    await rig.deliver(start())
+    rig.launcher.trainers[0].send(joined())
+    await settle()
+    cmd = abort()
+    await rig.deliver(cmd)
+    return cmd
+
+
+@pytest.mark.parametrize(
+    ("scenario", "status", "reason", "digest"),
+    [
+        pytest.param(
+            _rejected_invalid, "REJECTED", "ATTEMPT_PLAN_INVALID", "command", id="rejected-invalid"
+        ),
+        pytest.param(
+            _rejected_conflict, "REJECTED", "PLAN_CONFLICT", "command", id="rejected-conflict"
+        ),
+        pytest.param(
+            _failed_redelivered_prepare,
+            "FAILED",
+            "TRAINER_FAILED",
+            "command",
+            id="failed-prepare-of-an-earlier-agent-process",
+        ),
+        pytest.param(
+            _failed_redelivered_start,
+            "FAILED",
+            "TRAINER_FAILED",
+            "plan",
+            id="failed-start-of-an-earlier-agent-process",
+        ),
+        pytest.param(
+            _failed_integrity_of_start,
+            "FAILED",
+            "INTEGRITY_MISMATCH",
+            "plan",
+            id="failed-start-integrity",
+        ),
+        pytest.param(_failed_launch, "FAILED", "TRAINER_FAILED", "plan", id="failed-launch"),
+        pytest.param(
+            _failed_by_the_trainer, "FAILED", "PEER_UNREACHABLE", "plan", id="failed-by-trainer"
+        ),
+        pytest.param(_aborted_running, "ABORTED", "", "plan", id="aborted-running"),
+        pytest.param(
+            _aborted_never_received, "ABORTED", "", "", id="aborted-never-received-empty-digest"
+        ),
+    ],
+)
+def test_the_last_report_answers_its_command_with_the_received_digest(
+    tmp_path: Path, scenario: Any, status: str, reason: str, digest: str
+) -> None:
+    # #9 items 2 and 3 (docs/collectives.md 7.1, 7.2): the request_id of the command answered
+    # and the digest the agent received (the PrepareAttempt Command.digest, the StartAttempt
+    # plan_digest); empty only for an attempt never received.
+    answered: list[registry_pb2.Command] = []
+
+    async def script(rig: Rig) -> None:
+        answered.append(await scenario(rig))
+
+    rig = run_rig(tmp_path, script)
+
+    (cmd,) = answered
+    expected_digest = {
+        "command": cmd.digest,
+        "plan": plan_digest(),  # the StartAttempt plan_digest
+        "": "",
+    }[digest]
+    last = rig.service.attempt_calls()[-1]
+    assert rig.service.attempts()[-1] == (cmd.request_id, status, reason)
+    assert last.plan_digest == expected_digest
+    assert (last.node_id, last.boot_id) == (ME, BOOT)
+    assert len(rig.launcher.trainers) <= 1
+
+
+@pytest.mark.parametrize(
+    ("smoke", "detail"),
+    [
+        pytest.param(passing_smoke(sum_mismatches=1), "smoke result: sum_mismatch", id="sum"),
+        pytest.param(
+            dataclasses.replace(
+                passing_smoke(), tensor_ops=passing_smoke().tensor_ops + 1, buffer_bytes_after=2048
+            ),
+            "smoke result: tensor_ops,buffer_growth",
+            id="ops-and-buffer-growth",
+        ),
+    ],
+)
+def test_a_smoke_that_did_not_pass_is_failed_trainer_failed_and_never_completed(
+    tmp_path: Path, smoke: SmokeResult, detail: str
+) -> None:
+    # #9 item 4: COMPLETED with ``smoke`` only when smoke_result_verdict passes; otherwise
+    # FAILED TRAINER_FAILED with the violations in ``detail`` (no smoke in the report).
+    async def script(rig: Rig) -> None:
+        await rig.deliver(prepare())
+        await rig.deliver(start())
+        rig.launcher.trainers[0].send(joined(), completed(smoke))
+        await settle()
+        await rig.clock.advance(60.0)  # no late COMPLETED either
+
+    rig = run_rig(tmp_path, script)
+
+    assert rig.service.attempts() == [
+        ("prep-1", "PREPARED", ""),
+        ("start-1", "STARTED", ""),
+        ("start-1", "FAILED", "TRAINER_FAILED"),
+    ]
+    last = rig.service.attempt_calls()[-1]
+    assert last.detail == detail
+    assert not last.HasField("smoke")
+    assert last.plan_digest == object_hash(attempt_plan(), "attempt_plan")
+
+
+@dataclass
+class AbortWitness(FakeService):
+    """Records the trainer's exit code at the moment ABORTED is sent (None: still running)."""
+
+    launcher: FakeLauncher | None = None
+    at_aborted: list[int | None] = field(default_factory=list)
+
+    async def report_attempt(self, request: Any) -> Any:
+        if request.status == ABORTED and self.launcher is not None:
+            self.at_aborted.append(self.launcher.trainers[0].returncode)
+        return await super().report_attempt(request)
+
+
+@pytest.mark.parametrize("failed_first", [False, True], ids=["running", "after-a-detected-failure"])
+def test_aborted_is_sent_only_after_the_trainer_is_gone(tmp_path: Path, failed_first: bool) -> None:
+    # #9 item 5: a trainer that ignores SIGTERM is still running for half of watchdog_kill_ms;
+    # ABORTED waits for the SIGKILL and the exit, also when the watcher is already killing it.
+    service = AbortWitness()
+    pending: dict[str, Any] = {}
+
+    async def script(rig: Rig) -> None:
+        service.launcher = rig.launcher
+        await rig.deliver(prepare())
+        await rig.deliver(start())
+        trainer = rig.launcher.trainers[0]
+        trainer.send(joined())
+        if failed_first:
+            trainer.send(failed(ReasonCode.PEER_UNREACHABLE, 9, "reset"))
+        await settle()
+        aborting = asyncio.create_task(rig.deliver(abort()))
+        await rig.clock.advance(HALF_WATCHDOG_S - 0.1)
+        pending["status_before_kill"] = [s for _, s, _ in rig.service.attempts()]
+        pending["signals_before_kill"] = [s for s, _ in trainer.signals]
+        pending["done_before_kill"] = aborting.done()
+        await rig.clock.advance(0.1)
+        assert await aborting
+
+    rig = run_rig(tmp_path, script, service=service, obeys_term=False)
+
+    assert "ABORTED" not in pending["status_before_kill"]
+    assert pending["signals_before_kill"] == [signal.SIGTERM]
+    assert pending["done_before_kill"] is False
+    assert service.at_aborted == [-signal.SIGKILL]
+    assert [s for s, _ in rig.launcher.trainers[0].signals] == [signal.SIGTERM, signal.SIGKILL]
+    assert rig.service.attempts()[-1] == ("abort-1", "ABORTED", "")
+
+
+async def _redeliver_before_joined(rig: Rig) -> None:
+    assert not await rig.deliver(start())
+    assert not await rig.deliver(prepare())
+
+
+async def _redeliver_after_started(rig: Rig) -> None:
+    rig.launcher.trainers[0].send(joined())
+    await settle()
+    assert not await rig.deliver(start())
+    assert not await rig.deliver(prepare())
+
+
+async def _redeliver_after_completed(rig: Rig) -> None:
+    rig.launcher.trainers[0].send(joined(), completed(passing_smoke()))
+    await settle()
+    assert not await rig.deliver(start())
+    assert not await rig.deliver(prepare())
+
+
+async def _redeliver_after_failed(rig: Rig) -> None:
+    rig.launcher.trainers[0].send(joined(), failed(ReasonCode.COLLECTIVE_TIMEOUT, 4))
+    await settle()
+    assert not await rig.deliver(start())
+    assert not await rig.deliver(prepare())
+
+
+@pytest.mark.parametrize(
+    ("later", "statuses", "still_running"),
+    [
+        pytest.param(_redeliver_before_joined, ["PREPARED"], True, id="before-joined"),
+        pytest.param(_redeliver_after_started, ["PREPARED", "STARTED"], True, id="after-started"),
+        pytest.param(
+            _redeliver_after_completed,
+            ["PREPARED", "STARTED", "COMPLETED"],
+            False,
+            id="after-completed",
+        ),
+        pytest.param(
+            _redeliver_after_failed, ["PREPARED", "STARTED", "FAILED"], False, id="after-failed"
+        ),
+    ],
+)
+def test_a_redelivered_prepare_or_start_never_starts_a_second_trainer(
+    tmp_path: Path, later: Any, statuses: list[str], still_running: bool
+) -> None:
+    # #9 item 3 (docs/collectives.md 9): the same request_id and digest again is a repeat:
+    # no new trainer, and a running one is neither restarted nor signalled.
+    running: list[bool] = []
+
+    async def script(rig: Rig) -> None:
+        await rig.deliver(prepare())
+        await rig.deliver(start())
+        await later(rig)
+        trainer = rig.launcher.trainers[0]
+        running.append(trainer.returncode is None and trainer.signals == [])
+
+    rig = run_rig(tmp_path, script)
+
+    assert len(rig.launcher.launched) == 1
+    assert running == [still_running]
+    assert [s for _, s, _ in rig.service.attempts()] == statuses
+
+
+def test_a_redelivered_start_resends_an_undelivered_started_without_a_new_trainer(
+    tmp_path: Path,
+) -> None:
+    service = OrderedService(down={STARTED})
+    seen: dict[str, Any] = {}
+
+    async def script(rig: Rig) -> None:
+        await rig.deliver(prepare())
+        await rig.deliver(start())
+        rig.launcher.trainers[0].send(joined())
+        await settle()
+        seen["queued"] = _statuses(rig.handler.undelivered("start-1"))
+        service.down.clear()
+        assert await rig.deliver(start())  # a repeat: the outstanding STARTED again
+
+    rig = run_rig(tmp_path, script, service=service)
+
+    assert seen["queued"] == [("STARTED", "")]
+    assert service.delivered == ["PREPARED", "STARTED"]
+    assert len(rig.launcher.launched) == 1
+    assert rig.handler.undelivered("start-1") == ()
+
+
+class LeaseLost(OrderedService):
+    """COMPLETED is refused with FAILED_PRECONDITION: the registration is gone."""
+
+    async def report_attempt(self, request: Any) -> Any:
+        if request.status == COMPLETED:
+            self.calls.append(request)
+            raise RpcError(
+                CollectiveRpc.REPORT_ATTEMPT, grpc.StatusCode.FAILED_PRECONDITION, "LEASE_EXPIRED"
+            )
+        return await super().report_attempt(request)
+
+
+def test_a_lost_registration_ends_the_retries_of_the_final_report(tmp_path: Path) -> None:
+    # #8 CR-2: the final report is retried until delivered, aborted or the registration is lost.
+    service = LeaseLost()
+
+    async def script(rig: Rig) -> None:
+        await rig.deliver(prepare())
+        await rig.deliver(start())
+        rig.launcher.trainers[0].send(joined(), completed(passing_smoke()))
+        await settle()
+        await rig.clock.advance(60.0)
+
+    rig = run_rig(tmp_path, script, service=service)
+
+    assert _sent(service) == [STARTED, COMPLETED]  # tried once, never again
+    assert rig.handler.undelivered("start-1") == ()
+
+
+def test_the_end_of_the_registration_ends_the_retries_of_the_final_report(
+    tmp_path: Path,
+) -> None:
+    service = OrderedService(down={COMPLETED})
+    sleeping: list[int] = []
+
+    async def script(rig: Rig) -> None:
+        await rig.deliver(prepare())
+        await rig.deliver(start())
+        rig.launcher.trainers[0].send(joined(), completed(passing_smoke()))
+        await settle()
+        assert rig.clock.sleeping == 1  # the retry waits for its backoff
+        await rig.handler.release()  # the agent stops or loses its registration
+        sleeping.append(rig.clock.sleeping)
+        await rig.clock.advance(60.0)
+
+    run_rig(tmp_path, script, service=service)
+
+    assert sleeping == [0]
+    assert _sent(service).count(COMPLETED) == 1
+    assert service.delivered == ["PREPARED", "STARTED"]

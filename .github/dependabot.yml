@@ -1,0 +1,35 @@
+# Update path for every pin (sprut-worker#3 SEC-3/CR-5): the digest-pinned
+# base image (the FROM ... AS base line of the Dockerfile), the SHA-pinned
+# actions and the hashed Python locks. Dependabot only opens pull requests;
+# they pass the same CI. A Python update must still be re-locked with
+# scripts/lock.sh (two indexes, dev.txt constrained by runtime.txt): CI job
+# locks fails until requirements/ is exactly what lock.sh writes.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    # Patch releases and digest refreshes only: the Python minor is shared with
+    # requires-python, the locks and the mypy/ruff targets (README).
+    ignore:
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        patterns: ["*"]
+    # torch and torchvision are exact +cpu pins from the PyTorch CPU index,
+    # moved by hand together (pyproject.toml, scripts/lock.sh); never from PyPI.
+    ignore:
+      - dependency-name: torch
+      - dependency-name: torchvision

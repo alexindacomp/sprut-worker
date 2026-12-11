@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 import secrets
+import ssl
 from collections.abc import Awaitable, Callable
 from functools import cache
 from typing import TYPE_CHECKING, Any, Final
@@ -177,14 +178,45 @@ def channel_options(server_name: str | None) -> list[tuple[str, int | str]]:
     ]
     if server_name:
         # The coordinator certificate is verified against this name, not the dialled address.
+        # It only changes the name checked: the chain is still verified against the CA
+        # bundle, so a certificate for another name or from another CA is refused. The
+        # name comes from the agent's configuration, never from the coordinator.
         options.append(("grpc.ssl_target_name_override", server_name))
     return options
+
+
+def ca_bundle_problem(bundle: bytes) -> str | None:
+    """Why ``bundle`` is not a PEM CA bundle with at least one certificate, or None (#4 SEC-4).
+
+    gRPC falls back to the system roots for empty root certificates, so an
+    empty or garbage bundle must be refused before the credentials are built.
+    """
+    try:
+        text = bundle.decode("ascii")
+    except UnicodeDecodeError:
+        return "the CA bundle is not ASCII PEM"
+    if "-----BEGIN CERTIFICATE-----" not in text:
+        return "the CA bundle holds no certificate"
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    try:
+        context.load_verify_locations(cadata=text)
+    except (ssl.SSLError, ValueError):
+        return "the CA bundle is not a valid PEM certificate list"
+    if context.cert_store_stats().get("x509", 0) < 1:
+        return "the CA bundle holds no certificate"
+    return None
 
 
 def secure_channel(
     address: str, server_name: str | None, ca_bundle: bytes, certificate: bytes, private_key: bytes
 ) -> grpc.aio.Channel:
-    """A mutual-TLS channel to the coordinator; there is no insecure variant."""
+    """A mutual-TLS channel to the coordinator; there is no insecure variant.
+
+    Raises ValueError for a CA bundle without a certificate (never the system roots).
+    """
+    problem = ca_bundle_problem(ca_bundle)
+    if problem is not None:
+        raise ValueError(problem)
     credentials = grpc.ssl_channel_credentials(
         root_certificates=ca_bundle, private_key=private_key, certificate_chain=certificate
     )

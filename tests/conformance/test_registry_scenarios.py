@@ -23,11 +23,12 @@ another digest than the delivered one).
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import grpc
 import pytest
@@ -164,6 +165,37 @@ def test_every_scenario_has_agent_side_events() -> None:
             i for i in range(len(scenario["events"])) if _skip_reason(scenario, i) is None
         ]
         assert agent_side, scenario["name"]
+
+
+# Pinned classification of node-registry/scenarios.json (#4 QR-1): a classifier change or a
+# vector change that replays fewer events (or skips more for one reason) fails here and is
+# reviewed, instead of passing quietly as more skips.
+REPLAYED_EVENTS: Final = 123
+SKIPPED_EVENTS: Final = {
+    "another certificate of the node_id: the agent has one node certificate": 2,
+    "coordinator side: ListNodes is an operator RPC; the agent never calls it": 26,
+    "coordinator side: enqueue_profile is coordinator-internal (no RPC)": 23,
+    "no usable identity: the agent always presents its mounted node certificate": 1,
+    "operator certificate: the agent holds only its node certificate": 9,
+    "the agent reports only commands delivered to it, with the delivered digest": 4,
+    f"the agent sends NodeCapabilities schema_version {CAPABILITIES_SCHEMA_VERSION}": 1,
+    "the agent takes every node_id carrier from its own certificate": 4,
+}
+
+
+def test_the_replayed_and_skipped_events_are_pinned_per_reason() -> None:
+    replayed = 0
+    skipped: Counter[str] = Counter()
+    for scenario in vectors.load(SCENARIOS)["scenarios"]:
+        for index in range(len(scenario["events"])):
+            reason = _skip_reason(scenario, index)
+            if reason is None:
+                replayed += 1
+            else:
+                skipped[reason] += 1
+
+    assert (replayed, dict(skipped)) == (REPLAYED_EVENTS, SKIPPED_EVENTS)
+    assert len(EVENTS) == REPLAYED_EVENTS + sum(SKIPPED_EVENTS.values())
 
 
 # --- Replay -----------------------------------------------------------------------------

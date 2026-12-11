@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from sprut_worker.memory import is_out_of_memory
 from sprut_worker.trainer.child import EventWriter, OpGuard
-from sprut_worker.trainer.collective import classify
+from sprut_worker.trainer.collective import TrainerFailure, check_listeners, classify
 from sprut_worker.trainer.contract import ReasonCode
-from sprut_worker.trainer.host import interface_counters, rss_bytes
+from sprut_worker.trainer.host import interface_counters, listening_sockets, rss_bytes
 from sprut_worker.trainer.protocol import (
     EXIT_FAILED,
     PROGRESS_INTERVAL_S,
@@ -166,3 +168,69 @@ def test_interface_counters_read_the_kernel_statistics(tmp_path: Path) -> None:
 def test_rss_is_read_from_proc() -> None:
     assert rss_bytes() > 0
     assert rss_bytes(Path("/nonexistent/statm")) == 0
+
+
+def _fake_proc(tmp_path: Path, tcp: str, tcp6: str | None = None) -> Path:
+    proc = tmp_path / "proc"
+    fd = proc / "self" / "fd"
+    fd.mkdir(parents=True)
+    (fd / "3").symlink_to("socket:[1001]")
+    (fd / "4").symlink_to("socket:[1002]")
+    (fd / "5").symlink_to("/dev/null")
+    net = proc / "self" / "net"
+    net.mkdir()
+    header = (
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  "
+        "timeout inode\n"
+    )
+    (net / "tcp").write_text(header + tcp, encoding="ascii")
+    if tcp6 is not None:
+        (net / "tcp6").write_text(header + tcp6, encoding="ascii")
+    return proc
+
+
+def test_listening_sockets_are_the_own_listen_rows_of_proc_net(tmp_path: Path) -> None:
+    proc = _fake_proc(
+        tmp_path,
+        # 127.0.0.1:29500 LISTEN (own), 0.0.0.0:22 LISTEN (another process), an established one.
+        "   0: 0100007F:733C 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 1001\n"
+        "   1: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0 0 9999\n"
+        "   2: 0100007F:9C40 0100007F:733C 01 00000000:00000000 00:00000000 00000000  1000 0 "
+        "1002\n",
+        # ::ffff:127.0.0.1:40000 LISTEN (own).
+        "   0: 0000000000000000FFFF00000100007F:9C40 00000000000000000000000000000000:0000 0A "
+        "00000000:00000000 00:00000000 00000000  1000 0 1002\n",
+    )
+
+    found = listening_sockets(proc)
+
+    assert found == [
+        (ipaddress.ip_address("127.0.0.1"), 29500),
+        (ipaddress.ip_address("::ffff:127.0.0.1"), 40000),
+    ]
+    assert listening_sockets(tmp_path / "missing") is None
+
+
+@pytest.mark.parametrize(
+    ("sockets", "passes"),
+    [
+        pytest.param([("127.0.0.1", 29500), ("::ffff:127.0.0.1", 40000)], True, id="planned"),
+        pytest.param([("0.0.0.0", 40000)], False, id="wildcard"),  # noqa: S104
+        pytest.param([("127.0.0.2", 40000)], False, id="another-address"),
+        pytest.param(None, False, id="unreadable"),
+    ],
+)
+def test_the_trainer_listens_only_on_its_planned_binds(
+    sockets: list[tuple[str, int]] | None, passes: bool
+) -> None:
+    def listening() -> list[tuple[Any, int]] | None:
+        if sockets is None:
+            return None
+        return [(ipaddress.ip_address(ip), port) for ip, port in sockets]
+
+    if passes:
+        check_listeners({"127.0.0.1"}, listening)
+        return
+    with pytest.raises(TrainerFailure) as error:
+        check_listeners({"127.0.0.1"}, listening)
+    assert error.value.reason_code == ReasonCode.TRAINER_FAILED

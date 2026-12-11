@@ -140,24 +140,30 @@ def test_load_accepts_a_symlink_that_stays_inside_test_vectors(tree: Path) -> No
 
 
 @pytest.mark.parametrize(
-    ("content", "match"),
+    ("content", "cause"),
     [
-        pytest.param(None, "No such file", id="missing-file"),
-        pytest.param('{"cases": [', "Expecting", id="truncated-json"),
-        pytest.param('﻿{"cases": []}', "BOM", id="utf8-bom"),
-        pytest.param('[{"name": "a"}]', "top level is not a JSON object", id="top-level-array"),
+        pytest.param(None, FileNotFoundError, id="missing-file"),
+        pytest.param('{"cases": [', json.JSONDecodeError, id="truncated-json"),
+        pytest.param('\ufeff{"cases": []}', json.JSONDecodeError, id="utf8-bom"),
+        pytest.param('[{"name": "a"}]', None, id="top-level-array"),
     ],
 )
 def test_load_rejects_unreadable_or_non_object_files(
-    tree: Path, content: str | None, match: str
+    tree: Path, content: str | None, cause: type[Exception] | None
 ) -> None:
+    # #3 QR-3: the error names the file and keeps the cause; OS and json message texts vary.
     if content is not None:
         (tree / "v.json").write_text(content, encoding="utf-8")
 
-    with pytest.raises(vectors.VectorError, match=match) as exc:
+    with pytest.raises(vectors.VectorError) as exc:
         vectors.load("v.json")
 
     assert str(exc.value).startswith("v.json: ")
+    if cause is None:
+        assert exc.value.__cause__ is None
+        assert str(exc.value) == "v.json: top level is not a JSON object"
+    else:
+        assert type(exc.value.__cause__) is cause
 
 
 def test_cases_returns_named_params_in_file_order_filtered_by_where(tree: Path) -> None:

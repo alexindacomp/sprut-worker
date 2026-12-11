@@ -19,11 +19,11 @@ and an image whose only command is `version`.
 | `src/sprut_worker/benchmark/` | Benchmark child: `python -m sprut_worker.benchmark run` (spec on stdin, result on stdout; a CPU run uses the standard library only and never imports torch) and `probe` (devices, real single-process CPU Gloo check with torch); S1 CPU workload is a pure-Python MLP fixture, the CUDA backend and the T15 timing check need a CUDA torch (not in this CPU-only image). The fake benchmark is selected only by the agent config `test_mode.fake_benchmark` (tests) |
 | `src/sprut_worker/trainer/` | Trainer child of stage S2 (sprut-worker#7): `python -m sprut_worker.trainer run` runs one rank of a `collective_smoke` attempt (TrainerSpec on stdin, JSON-line events on stdout): TCPStore on rank 0 bound exactly to its address (`master_listen_fd`), PrefixStore per attempt, first message `trainer_hello` compared before any tensor collective, CPU Gloo on `GLOO_SOCKET_IFNAME`, status/count collective before every all_reduce, latency series, SmokeResult. Tests run three local processes through a static launcher (`tests/trainer/launcher.py`) |
 | `src/sprut/` | **Generated** from `contracts/proto` by `scripts/gen-proto.sh` (package `sprut.v1`: messages, gRPC stubs, `.pyi` type stubs; `sprut.CONTRACTS_VERSION`). Never edit by hand |
-| `contracts/` | Git submodule [`sprut-contracts`](https://github.com/alexindacomp/sprut-contracts), pinned to a release tag (v0.10.0) |
+| `contracts/` | Git submodule [`sprut-contracts`](https://github.com/alexindacomp/sprut-contracts), pinned to a release tag (v0.10.1; CI checks that the submodule commit is tag `v$(cat contracts/VERSION)`) |
 | `tests/` | pytest; `tests/conformance/vectors.py` loads `contracts/test-vectors`; `tests/integration` needs a coordinator binary (`scripts/integration.sh`) |
 | `requirements/` | Hashed locks written by `scripts/lock.sh`: `runtime.txt` (image, from PyPI), `dev.txt` (toolchain, from PyPI), `pytorch-cpu.txt` (CPU-only torch and torchvision, from the PyTorch CPU index; input `pytorch-cpu.in` generated from `pyproject.toml`), `tools.txt` (uv, the resolver) |
-| `Dockerfile` | Stages `deps`, `dev` (toolchain for `scripts/dev.sh`, not shipped) and `runtime` (the image, default target) |
-| `scripts/` | `dev.sh`, `check.sh`, `gen-proto.sh`, `lock.sh` |
+| `Dockerfile` | Stages `base` (the digest-pinned Python image), `deps`, `dev` (toolchain for `scripts/dev.sh`, not shipped) and `runtime` (the image, default target) |
+| `scripts/` | `dev.sh`, `check.sh`, `check-image.sh`, `gen-proto.sh`, `lock.sh`, `integration.sh` |
 
 The generated code lives in its own top-level package `sprut` (the Protobuf
 package path `sprut/v1`), because protoc writes absolute imports such as
@@ -48,7 +48,9 @@ Everything runs in the dev container (Dockerfile target `dev`: the pinned base
 image with `requirements/dev.txt` installed by `pip --require-hashes`). The only
 host requirements are bash, git and a local Docker Engine; nothing is installed
 on the host. `scripts/dev.sh <command>` runs one command in that container with
-the repository mounted at `/src`, as your user, without network.
+the repository mounted at `/src`, as your user, without network, without
+capabilities (`--cap-drop ALL --security-opt no-new-privileges`) and with at
+most 512 processes/threads (`--pids-limit 512`).
 
 ```sh
 git submodule update --init          # contracts/ at the pinned tag
@@ -69,6 +71,10 @@ scripts/dev.sh ruff format                # apply formatting
 scripts/gen-proto.sh           # regenerate src/sprut from contracts/proto
 scripts/gen-proto.sh --check   # regenerate and fail if src/sprut differs from the git index
 ```
+
+`--check` runs on the host only (it needs git; the dev container refuses it).
+Every proto must be in `contracts/proto/sprut/v1`: a proto in another package
+fails the script until it is extended for that package.
 
 protoc and its plugins come from the dev lock (`grpcio-tools`, `mypy-protobuf`).
 After moving the submodule to a new contracts tag, run `scripts/gen-proto.sh`
@@ -103,6 +109,11 @@ PyTorch packages out (`--no-emit-package`); they are locked alone in
 holds a CUDA package (`nvidia-*`, `cuda-*`, `triton`). Moving torch means
 editing both exact pins in `pyproject.toml` and running `lock.sh`.
 
+CI job `locks` runs `scripts/lock.sh` and fails if `requirements/` changes, so
+a dependency edited in `pyproject.toml` without re-locking is caught. It needs
+the network and also fails when an index adds a file to an already pinned
+version (the lock lists every file's hash): re-lock and commit then too.
+
 ### Integration test with the coordinator
 
 ```sh
@@ -127,16 +138,28 @@ RPC by sprut-contracts#19 CR-6, no CLI).
 ```sh
 docker build --build-arg VERSION=0.0.0-dev -t sprut-worker .
 docker run --rm --network none sprut-worker version
+scripts/check-image.sh sprut-worker 0.0.0-dev   # the image checks of CI
 ```
 
 The image runs as the numeric user `65532:65532`, holds only the runtime locks
-(with the CPU-only torch) and `src/` (root-owned, read-only for the user), no build tools beyond the base
-image, no credentials, no model weights. `.dockerignore` is an allowlist of the
-locks and the sources. CI builds and checks the image but never pushes it.
+(with the CPU-only torch) and `src/` (root-owned, no group/other write,
+read-only for the user), no pip and no build tools, no setuid/setgid files, no
+credentials, no model weights. The build runs `pip check` on the installed
+locks. `.dockerignore` is an allowlist of the locks and the sources. CI builds
+and checks the image but never pushes it. Clients should still run it with
+`--cap-drop ALL --security-opt no-new-privileges --read-only`.
 
 ## CI
 
-`.github/workflows/ci.yml`: job `checks` (`scripts/check.sh lint|typecheck|test|codegen`)
-and job `image` (build; user is `65532:65532`; `version` runs with
-`--network none` and reports `contracts/VERSION`; no model weight files).
-Actions are pinned by commit SHA; the workflow token is `contents: read`.
+`.github/workflows/ci.yml`: job `checks` (the contracts submodule is on the tag
+of `contracts/VERSION`, then `scripts/check.sh lint|typecheck|test|codegen`),
+job `locks` (`scripts/lock.sh` leaves `requirements/` unchanged) and job `image`
+(build, then `scripts/check-image.sh`: user `65532:65532`; `version` with
+`--network none` reports `contracts/VERSION`; the generated stubs, grpc and
+torch import; no pip; `/opt/sprut-worker` root-owned without group/other
+write; no setuid/setgid files; no model weight files; no file over 50 MiB
+outside its allowlist). Every job has a timeout; a new push to a pull request
+cancels its running CI. Actions are pinned by commit SHA; the workflow token is
+`contents: read`. `.github/dependabot.yml` proposes weekly updates of the base
+image digest (Python patch releases only), the actions and the Python locks
+(not torch/torchvision); a Python update passes CI only after `scripts/lock.sh`.

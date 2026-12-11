@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,7 +15,14 @@ from google.protobuf.message import Message
 from google.protobuf.timestamp_pb2 import Timestamp
 
 from sprut.v1 import registry_pb2
-from sprut_worker.agent.agent import Agent, AgentClock, AgentOutcome, CheckResult
+from sprut_worker.agent.agent import (
+    Agent,
+    AgentClock,
+    AgentOutcome,
+    CheckResult,
+    heartbeat_seconds,
+    wire_code,
+)
 from sprut_worker.agent.commands import CommandLedger, VerifiedProfileTask, profile_task_digest
 from sprut_worker.agent.contract import AgentCheck, RpcName
 from sprut_worker.agent.rpc import CoordinatorUnreachable, RpcError
@@ -476,3 +484,72 @@ def test_unreadable_ledger_stops_before_any_call(tmp_path: Path) -> None:
 
     assert outcome.error
     assert registry.calls == []
+
+
+# --- #4 CR-1, CR-9, SEC-1 -------------------------------------------------------------------------
+
+
+def test_a_draining_record_of_an_earlier_process_is_left_and_registered_again(
+    tmp_path: Path,
+) -> None:
+    # RegisterNode of a record an earlier agent process left DRAINING keeps it DRAINING: it
+    # would never get work. The agent leaves it and registers again (OFFLINE -> REGISTERED).
+    def configure(r: FakeRegistry) -> None:
+        r.preflight = [registry_pb2.ReportPreflightResponse(state="DRAINING"), READY]
+        r.stop_after_heartbeats = 1
+
+    outcome, registry, clock = run_agent(tmp_path, configure)
+
+    assert outcome.clean
+    assert names(registry)[:6] == [
+        "RegisterNode",
+        "ReportPreflight",
+        "LeaveNode",
+        "RegisterNode",
+        "ReportPreflight",
+        "Heartbeat",
+    ]
+    assert clock.slept("session")  # a backoff before registering again
+
+
+def test_coordinator_codes_outside_the_wire_pattern_are_never_kept() -> None:
+    assert wire_code("LEASE_EXPIRED") == "LEASE_EXPIRED"
+    assert wire_code("") == ""
+    assert wire_code('X"}\n{"forged":"line') == ""
+    assert wire_code("ready") == ""
+    assert wire_code("A" * 64) == ""
+
+
+def test_a_rejection_with_a_forged_reason_code_is_kept_empty(tmp_path: Path) -> None:
+    def configure(r: FakeRegistry) -> None:
+        r.register = [registry_pb2.RegisterNodeResponse(state="REJECTED", reason_code="bad\ncode")]
+
+    outcome, _, _ = run_agent(tmp_path, configure)
+
+    assert (outcome.state, outcome.reason_code) == ("REJECTED", "")
+
+
+@pytest.mark.parametrize(
+    ("interval_ms", "seconds"),
+    [(0, 5.0), (1, 1.0), (5000, 5.0), (10_000, 10.0), (3_600_000, 10.0)],
+)
+def test_the_heartbeat_interval_stays_within_the_agent_bounds(
+    interval_ms: int, seconds: float
+) -> None:
+    assert heartbeat_seconds(interval_ms) == seconds
+
+
+def test_a_conflicting_command_is_logged_as_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The same request_id with another digest: CONFLICT, never run (#4 CR-9).
+    first, other = command("p1"), command("p1", digest="1" * 64)
+
+    def configure(r: FakeRegistry) -> None:
+        r.polls = [polled(first), polled(other)]
+
+    with caplog.at_level(logging.INFO, logger="sprut_worker.agent"):
+        run_agent(tmp_path, configure)
+
+    levels = [r.levelno for r in caplog.records if r.getMessage() == "command"]
+    assert levels == [logging.INFO, logging.WARNING]

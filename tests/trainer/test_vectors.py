@@ -100,6 +100,44 @@ def test_status_table(case: dict[str, Any]) -> None:
     assert got == case["expected"]
 
 
+def _rows(counts: list[int]) -> list[list[int]]:
+    """A status table that agrees on everything but ``count`` (seq 5, all_reduce, float32)."""
+    return [[1, 5, 1, 1, 128, 0, count] for count in counts]
+
+
+@pytest.mark.parametrize(
+    ("wrong", "first"),
+    [((i, j), i) for i in range(4) for j in range(i + 1, 4)],
+    ids=lambda v: str(v),
+)
+def test_status_count_mismatch_names_the_first_wrong_rank(
+    wrong: tuple[int, int], first: int
+) -> None:
+    # #9 item 8 (docs/collectives.md 6.2 rule 4 per row): with two wrong rows in any places,
+    # the lower rank is reported, also when +1 and -1 would cancel out in a sum.
+    counts = [128] * 4
+    counts[wrong[0]], counts[wrong[1]] = 129, 127
+
+    abort = status_table_verdict(_rows(counts), 512)
+
+    assert abort is not None
+    assert (abort.reason_code, abort.rank, abort.field) == ("COUNT_MISMATCH", first, "count")
+
+
+@pytest.mark.parametrize("count", [128, 129], ids=["floor", "ceil"])
+def test_status_count_not_divisible_by_world_size_is_rejected_on_rank_0(count: int) -> None:
+    # 385 elements cannot be split over 3 ranks: no per-rank count is right (never multiplied).
+    abort = status_table_verdict(_rows([count] * 3), 385)
+
+    assert abort is not None
+    assert (abort.reason_code, abort.rank, abort.field) == ("COUNT_MISMATCH", 0, "count")
+
+
+def test_status_count_equal_rows_pass_only_at_the_exact_share() -> None:
+    assert status_table_verdict(_rows([128] * 3), 384) is None
+    assert status_table_verdict(_rows([2**62] * 4), 2**64) is None  # no int64 product needed
+
+
 @vectors.parametrize_cases(CHECKS, key="sequence_cases")
 def test_operation_sequence(case: dict[str, Any]) -> None:
     assert smoke_operations(_smoke(case["smoke"]), case["schema_total"]) == case["expected"]

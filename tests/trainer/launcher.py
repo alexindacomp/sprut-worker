@@ -11,6 +11,7 @@ after ``timeout_s`` every process group is killed and the test fails.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import os
 import signal
 import socket
@@ -18,6 +19,7 @@ import subprocess
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Final
 
 import pytest
@@ -25,6 +27,8 @@ import pytest
 from sprut_worker.agent.canonical_json import object_hash
 from sprut_worker.agent.profiling import library_path
 from sprut_worker.trainer.protocol import (
+    AGENT_PID_ENV,
+    TEST_FAULTS_ENV,
     Event,
     EventKind,
     Fault,
@@ -58,11 +62,47 @@ TEST_TIMEOUTS: Final = {
 }
 
 
+# Ports for rank 0's TCPStore below the kernel's ephemeral range (#8 QR-5): a port the
+# kernel hands out for bind(0) or an outgoing connection can be taken between our probe
+# and the trainer's bind; one below the range is never handed out. 29500 (the plans'
+# default tcpstore port) is left out.
+FIXED_PORTS: Final = range(20000, 29000)
+_next_port = itertools.count(os.getpid() % len(FIXED_PORTS))
+
+
+def _ephemeral_range() -> tuple[int, int]:
+    try:
+        text = Path("/proc/sys/net/ipv4/ip_local_port_range").read_text(encoding="ascii")
+        low, high = (int(part) for part in text.split())
+    except (OSError, ValueError):
+        return 32768, 60999  # the Linux default
+    return low, high
+
+
+def _bindable(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind((LOOPBACK, port))
+        except OSError:
+            return False
+    return True
+
+
 def free_port() -> int:
+    """A loopback port nobody listens on, outside the ephemeral range when possible.
+
+    Tries up to 100 ports of FIXED_PORTS (from a per-process offset, so parallel test
+    processes start apart); falls back to a kernel-chosen port.
+    """
+    low, high = _ephemeral_range()
+    for _ in range(100):
+        port = FIXED_PORTS[next(_next_port) % len(FIXED_PORTS)]
+        if not low <= port <= high and _bindable(port):
+            return port
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind((LOOPBACK, 0))
-        port: int = probe.getsockname()[1]
-    return port
+        fallback: int = probe.getsockname()[1]
+    return fallback
 
 
 def node_id(index: int) -> str:
@@ -110,7 +150,7 @@ def plan_json(
 def specs(plan: dict[str, Any]) -> list[TrainerSpec]:
     digest = object_hash(plan, "attempt_plan")
     return [
-        TrainerSpec(plan, digest, rank, LOOPBACK if rank == 0 else "", LOOPBACK_INTERFACE)
+        TrainerSpec(plan, digest, rank, LOOPBACK if rank == 0 else "", LOOPBACK_INTERFACE, LOOPBACK)
         for rank in range(plan["world_size"])
     ]
 
@@ -150,6 +190,10 @@ def _environment(rank: int, world_size: int) -> dict[str, str]:
             "OMP_NUM_THREADS": "1",
             "RANK": str(rank),
             "WORLD_SIZE": str(world_size),
+            # This process is the trainers' parent here (the agent's role).
+            AGENT_PID_ENV: str(os.getpid()),
+            # The fixture's faults (T25, status faults) are admitted only with this switch.
+            TEST_FAULTS_ENV: "1",
         }
     )
     return env

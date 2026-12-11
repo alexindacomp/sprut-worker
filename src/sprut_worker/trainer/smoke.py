@@ -129,7 +129,14 @@ class SmokeRunner:
             if measured is not None and not measured.samples:
                 measured.wire_before = self._counters(self._interface)
                 measured.start_ns = self._clock_ns()
-            self._status(step.status_seq, OpKind.ALL_REDUCE_SUM, DtypeCode.FLOAT32, step, status)
+            self._status(
+                step.status_seq,
+                OpKind.ALL_REDUCE_SUM,
+                DtypeCode.FLOAT32,
+                step,
+                status,
+                view.numel(),
+            )
             start = self._clock_ns()
             self._reduce(step.reduce_seq, view)
             end = self._clock_ns()
@@ -146,7 +153,7 @@ class SmokeRunner:
                 sum_mismatches += int(torch.count_nonzero(view != self._sum))
             if index == last:
                 buffer_after, rss_after = self.buffer_bytes(), self._rss()
-        self._status(final_seq, OpKind.NONE, DtypeCode.NONE, None, Status.OK)
+        self._status(final_seq, OpKind.NONE, DtypeCode.NONE, None, Status.OK, 0)
         return SmokeResult(
             latencies=tuple(
                 self._latency(n, s)
@@ -181,12 +188,24 @@ class SmokeRunner:
         return Status.OK
 
     def _status(
-        self, seq: int, op_kind: OpKind, dtype: DtypeCode, step: TensorStep | None, status: Status
+        self,
+        seq: int,
+        op_kind: OpKind,
+        dtype: DtypeCode,
+        step: TensorStep | None,
+        status: Status,
+        count: int,
     ) -> None:
+        """The status/count collective of ``seq``; ``count`` = the local buffer's element count.
+
+        ``element_count`` is the guarded operation's planned size; ``count`` is
+        what this rank actually holds (view.numel()), so a short local buffer
+        is COUNT_MISMATCH before the guarded all_reduce (docs/collectives.md 6.2).
+        """
         elements = 0 if step is None else step.elements
         table = self._table
         table.zero_()
-        row = status_row(seq, op_kind, dtype, elements, int(status), elements)
+        row = status_row(seq, op_kind, dtype, elements, int(status), count)
         for column, value in enumerate(row):
             table[self._rank, column] = value
         self._reduce(seq, table)
