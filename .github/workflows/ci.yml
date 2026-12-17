@@ -4,6 +4,8 @@ on:
   push:
     branches: [master]
   pull_request:
+  # The release workflow (release.yml) runs these same gates before it pushes.
+  workflow_call:
 
 permissions:
   contents: read
@@ -78,7 +80,8 @@ jobs:
             exit 1
           fi
 
-  # Worker image (Dockerfile): built and checked, never pushed.
+  # The images (Dockerfile targets runtime, the default, and diagnostic): built
+  # and checked; only the release workflow (release.yml) pushes.
   image:
     needs: checks
     runs-on: ubuntu-24.04
@@ -97,3 +100,14 @@ jobs:
       # model weight files, no unexpected file over 50 MiB.
       - name: image checks (scripts/check-image.sh)
         run: scripts/check-image.sh sprut-worker:ci 0.0.0-ci
+
+      - name: docker build --target diagnostic
+        run: docker build --target diagnostic --build-arg VERSION=0.0.0-ci -t sprut-worker-diagnostic:ci .
+
+      # Image config (user, no VOLUME/HEALTHCHECK, ENTRYPOINT, no CMD, labels),
+      # filesystem (no pip, setuid, torch/grpc; /sprut/state 65532 0700; size),
+      # then a write and a read run with the exact diagnostic run profile of
+      # contracts/registry/run-profiles.json, judged by the contracts'
+      # reference verdict, and refused arguments.
+      - name: diagnostic image checks (scripts/check-diagnostic-image.sh)
+        run: scripts/check-diagnostic-image.sh sprut-worker-diagnostic:ci 0.0.0-ci

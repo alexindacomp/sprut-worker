@@ -1,0 +1,308 @@
+name: release
+
+# A version tag vMAJOR.MINOR.PATCH publishes the images of this repository to
+# GHCR by digest, with a release record, a ready-to-paste allowlist entry per
+# image and SHA256SUMS as GitHub release assets (README "Releasing").
+#
+# The tag is the version: the repository keeps no other version (pyproject's
+# version is an unused placeholder; the image version is the build argument
+# VERSION, written into sprut_worker/_version.py and the label
+# org.opencontainers.image.version and checked by the image checks), so
+# VERSION is the tag without its "v".
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# One release per tag at a time, never cancelled half-way through a push.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# bash -eo pipefail: a failing command anywhere in a pipeline fails the step.
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE_REPOSITORY: ghcr.io/alexindacomp/sprut-worker
+  # The lowest Sprut client version (the shared client version line,
+  # contracts schemas/image-allowlist.schema.json) that may use the images of
+  # a release: min_client_version of every allowlist entry. The one place to
+  # change it.
+  MIN_CLIENT_VERSION: "0.1.0"
+
+jobs:
+  # The tag is vMAJOR.MINOR.PATCH (no leading zeros) on a commit of master.
+  # The master check runs in the tagged commit, so it is advisory (README
+  # "Trust model"); the reviewed allowlist entry is the real gate.
+  tag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: tag is vMAJOR.MINOR.PATCH on master
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::tag is not vMAJOR.MINOR.PATCH: $TAG"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+            echo "::error::$TAG ($GITHUB_SHA) is not a commit of master"
+            exit 1
+          fi
+          echo "version=${TAG#v}" >>"$GITHUB_OUTPUT"
+
+  # The same gates as CI (.github/workflows/ci.yml): contracts tag, lint, type
+  # check, tests, codegen, locks, both images built and checked.
+  ci:
+    needs: tag
+    uses: ./.github/workflows/ci.yml
+
+  # One job per image. Built for linux/amd64 without provenance or SBOM
+  # attestations, so the pushed digest is that of a single-platform image
+  # manifest (contracts docs/images-and-ownership.md section 1), never an
+  # index; checked before the push and again on the image pulled back by
+  # digest.
+  publish:
+    needs: [tag, ci]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # S0 adds the runtime (agent/trainer) image here once its run
+          # profile is defined in sprut-contracts:
+          #   - target: runtime
+          #     tag_suffix: ""
+          #     purpose: worker
+          #     check: scripts/check-image.sh
+          - target: diagnostic
+            tag_suffix: -diagnostic
+            purpose: diagnostic
+            check: scripts/check-diagnostic-image.sh
+    env:
+      VERSION: ${{ needs.tag.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      PURPOSE: ${{ matrix.purpose }}
+      CHECK: ${{ matrix.check }}
+      IMAGE_TAG: ${{ needs.tag.outputs.version }}${{ matrix.tag_suffix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: docker build (linux/amd64, no attestations)
+        run: >-
+          docker build --platform linux/amd64 --provenance=false --sbom=false
+          --target "$TARGET" --build-arg VERSION="$VERSION" -t "sprut-worker-$TARGET:release" .
+
+      # Before anything is pushed: the local image must be one image manifest,
+      # never an index (attestations), or the push would burn the version. The
+      # containerd image store shows the image's own descriptor; the classic
+      # store has none and can only push one schema-2 image manifest.
+      - name: the local image is one image manifest
+        run: |
+          local="sprut-worker-$TARGET:release"
+          media="$(docker image inspect --format '{{if .Descriptor}}{{.Descriptor.MediaType}}{{end}}' "$local")"
+          store="$(docker info --format '{{json .DriverStatus}}')"
+          case "$media" in
+            application/vnd.oci.image.manifest.v1+json | application/vnd.docker.distribution.manifest.v2+json)
+              echo "ok: $local is $media" ;;
+            "")
+              if grep -q 'io.containerd.snapshotter' <<<"$store"; then
+                echo "::error::containerd image store without an image descriptor: cannot tell what would be pushed"
+                exit 1
+              fi
+              echo "ok: classic image store, docker push sends one schema-2 image manifest" ;;
+            *)
+              echo "::error::$local is $media, not a single image manifest (an index or attestations); nothing pushed"
+              exit 1 ;;
+          esac
+
+      - name: image checks before the push
+        run: '"$CHECK" "sprut-worker-$TARGET:release" "$VERSION"'
+
+      - name: docker login ghcr.io
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      # A released tag is never moved to another digest. Decided on the HTTP
+      # status of the registry, never on error text: a token for pull,push (as
+      # docker push itself asks for, so a package that does not exist yet still
+      # gets one), then GET of the tag's manifest. 404 (MANIFEST_UNKNOWN, or
+      # NAME_UNKNOWN when the package does not exist at all, i.e. the first
+      # release) means new; 200 means it exists; anything else stops before
+      # the push (a re-run is safe). The tokens go to curl through its config
+      # on stdin (printf is a shell builtin), never on a command line, and the
+      # registry token is masked.
+      - name: the image tag is new
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          path="${IMAGE_REPOSITORY#ghcr.io/}"
+          status="$(printf 'user = "%s:%s"\n' "$GITHUB_ACTOR" "$GITHUB_TOKEN" | curl --config - \
+            --silent --show-error --proto '=https' --max-time 60 --output token.json \
+            --write-out '%{http_code}' "https://ghcr.io/token?service=ghcr.io&scope=repository:$path:pull,push")"
+          if [[ "$status" != 200 ]]; then
+            echo "::error::ghcr.io token request for $path answered HTTP $status"
+            exit 1
+          fi
+          token="$(python3 -I -c 'import json, sys; print(json.load(sys.stdin)["token"])' <token.json)"
+          rm -f token.json
+          echo "::add-mask::$token"
+          status="$(printf 'header = "Authorization: Bearer %s"\n' "$token" | curl --config - \
+            --silent --show-error --proto '=https' --max-time 60 --output tag.json --write-out '%{http_code}' \
+            --header 'Accept: application/vnd.oci.image.index.v1+json' \
+            --header 'Accept: application/vnd.oci.image.manifest.v1+json' \
+            --header 'Accept: application/vnd.docker.distribution.manifest.list.v2+json' \
+            --header 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+            "https://ghcr.io/v2/$path/manifests/$IMAGE_TAG")"
+          case "$status" in
+            404) echo "ok: $IMAGE_REPOSITORY:$IMAGE_TAG is new ($(head -c 300 tag.json))" ;;
+            200) echo "::error::$IMAGE_REPOSITORY:$IMAGE_TAG exists already; a released tag never moves"; exit 1 ;;
+            *) echo "::error::GET of $IMAGE_REPOSITORY:$IMAGE_TAG answered HTTP $status: $(head -c 300 tag.json)"; exit 1 ;;
+          esac
+
+      # The digest is the SHA-256 of the manifest bytes the registry serves for
+      # the tag. Right after the push and before anything else: those bytes
+      # must be one single-platform image manifest, the same bytes must come
+      # back by digest, and the digest must be the one this job's push recorded
+      # for the image (RepoDigests).
+      - name: docker push
+        id: push
+        run: |
+          ref="$IMAGE_REPOSITORY:$IMAGE_TAG"
+          docker tag "sprut-worker-$TARGET:release" "$ref"
+          docker push --quiet "$ref"
+          docker buildx imagetools inspect --raw "$ref" >manifest.json
+          digest="sha256:$(sha256sum manifest.json | cut -d ' ' -f 1)"
+          python3 -I scripts/release_record.py check-manifest "$digest" manifest.json
+          docker buildx imagetools inspect --raw "$IMAGE_REPOSITORY@$digest" | cmp - manifest.json
+          pushed="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" \
+            | grep -F "$IMAGE_REPOSITORY@" || true)"
+          if [[ "$pushed" != "$IMAGE_REPOSITORY@$digest" ]]; then
+            echo "::error::the served digest $digest is not the one this push recorded: ${pushed:-none}"
+            exit 1
+          fi
+          echo "pushed $ref as $IMAGE_REPOSITORY@$digest"
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+
+      - name: pull back by digest and check again
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          docker image rm "sprut-worker-$TARGET:release" "$IMAGE_REPOSITORY:$IMAGE_TAG" >/dev/null
+          pulled="$IMAGE_REPOSITORY@$DIGEST"
+          docker pull --quiet --platform linux/amd64 "$pulled"
+          "$CHECK" "$pulled" "$VERSION"
+
+      # Unpacked size: the sum of the regular files of the image's filesystem
+      # (the same with either image store), without the three files Docker
+      # mounts into every container.
+      - name: release record and allowlist entry
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SOURCE_REPOSITORY: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          pulled="$IMAGE_REPOSITORY@$DIGEST"
+          platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$pulled")"
+          unpacked="$(docker run --rm --network none --cap-drop ALL --cap-add DAC_READ_SEARCH \
+            --security-opt no-new-privileges --user 0:0 --entrypoint find "$pulled" \
+            / -xdev -type f ! -path /etc/hosts ! -path /etc/hostname ! -path /etc/resolv.conf \
+            -printf '%s\n' | awk '{ s += $1 } END { printf "%d\n", s }')"
+          python3 -I scripts/release_record.py --target "$TARGET" --purpose "$PURPOSE" \
+            --repository "$IMAGE_REPOSITORY" --tag "$IMAGE_TAG" --version "$VERSION" \
+            --git-tag "$GITHUB_REF_NAME" --digest "$DIGEST" --manifest manifest.json \
+            --platform "$platform" --unpacked-size "$unpacked" \
+            --source-repository "$SOURCE_REPOSITORY" --source-commit "$GITHUB_SHA" \
+            --run-url "$RUN_URL" --min-client-version "$MIN_CLIENT_VERSION" --out release
+          {
+            echo "### $IMAGE_REPOSITORY:$IMAGE_TAG"
+            echo
+            echo "Release record:"
+            echo '```json'
+            cat "release/release-record-$TARGET.json"
+            echo '```'
+            echo "Allowlist entry (for a sprut-contracts release):"
+            echo '```json'
+            cat "release/allowlist-entry-$TARGET.json"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: release/
+          if-no-files-found: error
+
+      - name: docker logout ghcr.io
+        if: always()
+        run: docker logout ghcr.io
+
+  # The GitHub release of the tag with the records, the allowlist entries and
+  # SHA256SUMS. The only job that may write repository contents.
+  release:
+    needs: [tag, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.tag.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release
+
+      - name: SHA256SUMS
+        working-directory: release
+        run: |
+          sha256sum -- release-record-*.json allowlist-entry-*.json >SHA256SUMS
+          {
+            echo "### SHA256SUMS"
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: release notes
+        run: |
+          python3 -I - release <<'EOF' >notes.md
+          import json, os, sys
+          from pathlib import Path
+          print(f"sprut-worker {os.environ['VERSION']}. Images, pulled by digest:\n")
+          for path in sorted(Path(sys.argv[1]).glob("release-record-*.json")):
+              r = json.loads(path.read_text(encoding="utf-8"))
+              print(f"- `{r['dockerfile_target']}`: `{r['reference']}` ({r['platform']}, tag `{r['tag']}`)")
+          print("\nThe allowlist-entry-*.json assets are added to registry/image-allowlist.json only by a")
+          print("sprut-contracts release (code-owner review); until then no client runs these images.")
+          print("SHA256SUMS lists the SHA-256 of the other assets.")
+          EOF
+
+      - name: gh release create
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag
+          --title "sprut-worker $VERSION" --notes-file notes.md release/*

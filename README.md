@@ -18,12 +18,14 @@ and an image whose only command is `version`.
 | `src/sprut_worker/agent/` | Node agent (S1, sprut-worker#2): mTLS `NodeRegistryService` client, register/preflight/heartbeat/poll/drain/leave, command digest and request_id dedup, supervisor (benchmark as a child with deadline, limits, output cap, process-group kill), preflight checks, device selection, profile statistics and freshness; `python -m sprut_worker agent --config <file>` (JSON config, see `agent/config.py`) |
 | `src/sprut_worker/benchmark/` | Benchmark child: `python -m sprut_worker.benchmark run` (spec on stdin, result on stdout; a CPU run uses the standard library only and never imports torch) and `probe` (devices, real single-process CPU Gloo check with torch); S1 CPU workload is a pure-Python MLP fixture, the CUDA backend and the T15 timing check need a CUDA torch (not in this CPU-only image). The fake benchmark is selected only by the agent config `test_mode.fake_benchmark` (tests) |
 | `src/sprut_worker/trainer/` | Trainer child of stage S2 (sprut-worker#7): `python -m sprut_worker.trainer run` runs one rank of a `collective_smoke` attempt (TrainerSpec on stdin, JSON-line events on stdout): TCPStore on rank 0 bound exactly to its address (`master_listen_fd`), PrefixStore per attempt, first message `trainer_hello` compared before any tensor collective, CPU Gloo on `GLOO_SOCKET_IFNAME`, status/count collective before every all_reduce, latency series, SmokeResult. Tests run three local processes through a static launcher (`tests/trainer/launcher.py`) |
+| `src/sprut_worker/diagnostic/` | Diagnostic program of the smoke test (sprut-worker#12; contracts `docs/diagnostic-protocol.md`, protocol version 1): `write <nonce>` (compute, write the token to `/sprut/state`) or `read` (read it back), the stderr marker, one result line on stdout, then wait for SIGTERM (exit 0; exit 3 after 300 s without one). Standard library only; the only worker code in the diagnostic image |
 | `src/sprut/` | **Generated** from `contracts/proto` by `scripts/gen-proto.sh` (package `sprut.v1`: messages, gRPC stubs, `.pyi` type stubs; `sprut.CONTRACTS_VERSION`). Never edit by hand |
 | `contracts/` | Git submodule [`sprut-contracts`](https://github.com/alexindacomp/sprut-contracts), pinned to a release tag (v0.10.1; CI checks that the submodule commit is tag `v$(cat contracts/VERSION)`) |
 | `tests/` | pytest; `tests/conformance/vectors.py` loads `contracts/test-vectors`; `tests/integration` needs a coordinator binary (`scripts/integration.sh`) |
 | `requirements/` | Hashed locks written by `scripts/lock.sh`: `runtime.txt` (image, from PyPI), `dev.txt` (toolchain, from PyPI), `pytorch-cpu.txt` (CPU-only torch and torchvision, from the PyTorch CPU index; input `pytorch-cpu.in` generated from `pyproject.toml`), `tools.txt` (uv, the resolver) |
-| `Dockerfile` | Stages `base` (the digest-pinned Python image), `deps`, `dev` (toolchain for `scripts/dev.sh`, not shipped) and `runtime` (the image, default target) |
-| `scripts/` | `dev.sh`, `check.sh`, `check-image.sh`, `gen-proto.sh`, `lock.sh`, `integration.sh` |
+| `Dockerfile` | Stages `base` (the digest-pinned Python image), `deps`, `dev` (toolchain for `scripts/dev.sh`, not shipped), `hardened` (no pip, no setuid/setgid, user 65532), `diagnostic-src` and `diagnostic` (the diagnostic image, `--target diagnostic`) and `runtime` (the worker image, default target) |
+| `scripts/` | `dev.sh`, `check.sh`, `check-image.sh`, `check-diagnostic-image.sh` (+ its helper `diagnostic_check.py`), `release_record.py`, `gen-proto.sh`, `lock.sh`, `integration.sh` |
+| `.github/workflows/` | `ci.yml` (CI), `release.yml` (publishing, see [Releasing](#releasing)) |
 
 The generated code lives in its own top-level package `sprut` (the Protobuf
 package path `sprut/v1`), because protoc writes absolute imports such as
@@ -149,6 +151,39 @@ locks. `.dockerignore` is an allowlist of the locks and the sources. CI builds
 and checks the image but never pushes it. Clients should still run it with
 `--cap-drop ALL --security-opt no-new-privileges --read-only`.
 
+### Diagnostic image
+
+```sh
+docker build --target diagnostic --build-arg VERSION=0.0.0-dev -t sprut-worker-diagnostic .
+scripts/check-diagnostic-image.sh sprut-worker-diagnostic 0.0.0-dev   # the checks of CI
+```
+
+The image of the clients' smoke test (contracts `docs/diagnostic-protocol.md`,
+`registry/diagnostic-protocol.json`; CF16). It is the `hardened` base (no pip,
+no setuid/setgid files, user `65532:65532`) plus `src/sprut_worker/diagnostic`
+and the package root, compiled, root-owned, in the interpreter's
+site-packages; no locks, no torch, grpc or protobuf (about 45 MB packed).
+`ENTRYPOINT ["/usr/local/bin/python3", "-I", "-m", "sprut_worker.diagnostic"]`
+(`-I`: no `PYTHON*` variable, user site or working directory is used), no `CMD`
+(no arguments: exit 2), `WORKDIR /`, no `VOLUME`, no `HEALTHCHECK`.
+`/sprut/state` is owned by `65532:65532` with mode 0700, so a new named volume
+mounted there is writable for the user (Docker copies the ownership into it).
+Labels: the OCI title `sprut-worker-diagnostic`, source and version, and
+`io.github.alexindacomp.sprut-worker.diagnostic.protocol-version=1` — never a
+label in the Sprut namespace `io.github.alexindacomp.sprut.`, which belongs to
+the clients' ownership labels.
+
+`scripts/check-diagnostic-image.sh` checks the image config and filesystem, then
+runs the smoke test as a client does: a new volume `sprut-diag-<32 hex>`, a
+`write <nonce>` and a `read` container (`sprut-diag-<32 hex>-write/-read`,
+`docker create` then `docker start`) with exactly the options of the
+`diagnostic` profile of `contracts/registry/run-profiles.json` (read from the
+file, limits substituted), each judged by the contracts' reference verdict
+(`diagnostic_run_verdict` of `contracts/tools/validate.py`: the container
+inspect, the result line and the compute value recomputed on the host, the
+stderr marker, `docker stop -t 2` → exit 0), then refused arguments (exit 2,
+nothing on stdout). It removes only the containers and the volume it created.
+
 ## CI
 
 `.github/workflows/ci.yml`: job `checks` (the contracts submodule is on the tag
@@ -158,8 +193,89 @@ job `locks` (`scripts/lock.sh` leaves `requirements/` unchanged) and job `image`
 `--network none` reports `contracts/VERSION`; the generated stubs, grpc and
 torch import; no pip; `/opt/sprut-worker` root-owned without group/other
 write; no setuid/setgid files; no model weight files; no file over 50 MiB
-outside its allowlist). Every job has a timeout; a new push to a pull request
-cancels its running CI. Actions are pinned by commit SHA; the workflow token is
-`contents: read`. `.github/dependabot.yml` proposes weekly updates of the base
-image digest (Python patch releases only), the actions and the Python locks
-(not torch/torchvision); a Python update passes CI only after `scripts/lock.sh`.
+outside its allowlist; then `docker build --target diagnostic` and
+`scripts/check-diagnostic-image.sh`). Every job has a timeout; a new push to a
+pull request cancels its running CI. Actions are pinned by commit SHA; the
+workflow token is `contents: read`. The release workflow calls this workflow
+(`workflow_call`) as its gate. `.github/dependabot.yml` proposes weekly updates
+of the base image digest (Python patch releases only), the actions and the
+Python locks (not torch/torchvision); a Python update passes CI only after
+`scripts/lock.sh`.
+
+## Releasing
+
+A release publishes the diagnostic image
+`ghcr.io/alexindacomp/sprut-worker:<version>-diagnostic` (linux/amd64) for the
+allowlist of the Sprut clients. The tag is the version: the repository keeps
+no other version source (the image version is the build argument `VERSION`).
+
+1. On a commit of `master` that passed CI, push a tag `vMAJOR.MINOR.PATCH`
+   (no leading zeros), preferably signed: `git tag -s v0.1.0 -m "sprut-worker
+   0.1.0"`, `git push origin v0.1.0`.
+2. `.github/workflows/release.yml` refuses any other tag and a tag that is not
+   on `master`, then runs all of CI (`ci.yml`) as its gate. For each image of
+   its target list (now only `diagnostic`) it builds with
+   `--platform linux/amd64 --provenance=false --sbom=false` (no attestation,
+   so the digest is that of one image manifest, not an index), refuses before
+   any push a local image that is not one image manifest, runs the image
+   checks, refuses a tag that exists in GHCR already (decided on the
+   registry's HTTP status: 404 is new, also for a package that does not exist
+   yet; 200 or anything else stops; a released tag never moves), pushes with
+   the workflow's `GITHUB_TOKEN` (`packages: write` in this job only), takes
+   the digest as the SHA-256 of the manifest the registry serves for the tag
+   (`docker buildx imagetools inspect --raw`), checks right away that those
+   bytes are one single-platform image manifest, come back the same by digest
+   and that the digest is the one the push recorded, removes the local image,
+   pulls it back by digest
+   and runs the image checks again on it (they include the platform
+   `linux/amd64` of the pulled image's config).
+3. The job then writes the release record and the allowlist entry
+   (`scripts/release_record.py`, which refuses a digest whose manifest bytes
+   do not hash to it or are not a single-platform image manifest, i.e. an
+   index or attestations; the entry is validated against
+   `contracts/schemas/image-allowlist.schema.json` with the contracts' own
+   validator; `min_client_version` comes from `MIN_CLIENT_VERSION` in the
+   workflow, `0.1.0`) and shows both in the job summary. The last job
+   (`contents: write` only there) creates the GitHub release of the tag with
+   the assets `release-record-<target>.json` (repository, tag, digest,
+   platform, media type, download size = config + layers of the manifest,
+   unpacked size = the image's files, source commit, git tag, workflow run,
+   Dockerfile target, base image reference, contracts version, diagnostic
+   protocol version), `allowlist-entry-<target>.json` and `SHA256SUMS`.
+4. Once, after the first release: make the package public — GitHub →
+   Packages → `sprut-worker` → Package settings → Danger Zone → Change
+   visibility → Public (the `GITHUB_TOKEN` cannot change it). Clients then pull
+   anonymously by digest:
+   `docker pull ghcr.io/alexindacomp/sprut-worker@sha256:<digest>`.
+5. A client runs the image only after its digest is in the bundled allowlist
+   (`registry/image-allowlist.json`), which only a sprut-contracts release
+   fills: a pull request there pastes `allowlist-entry-diagnostic.json`, names
+   this release (record, workflow run, source commit) as its provenance and
+   needs code-owner review (contracts `docs/images-and-ownership.md` section 2,
+   `SECURITY.md`).
+
+**Trust model (accepted risk).** The "tag on `master`" guard runs in the
+workflow of the tagged commit, so anyone who can push a tag can change it: it
+is advisory. The repository is private on GitHub Free, which offers no tag
+ruleset, branch protection or environment protection (direct pushes to
+`master` are covered by the same accepted risk). The same tagged workflow
+writes the release record, so the record alone proves nothing. The real gate
+is the reviewed sprut-contracts release that adds the allowlist entry. Whoever
+pastes it checks against GitHub itself, not the record:
+`gh run view <run id of workflow_run_url> -R alexindacomp/sprut-worker --json headSha,event,workflowName`
+must show `event` `push`, `workflowName` `release` and `headSha` equal to the
+record's `source_commit`; that commit is on `master`
+(`git merge-base --is-ancestor <commit> origin/master`);
+`.github/workflows/release.yml` at that commit is identical to `master`'s
+(`git diff --exit-code <commit> origin/master -- .github/workflows/release.yml`);
+and the digest pulls anonymously
+(`docker pull ghcr.io/alexindacomp/sprut-worker@<digest>`).
+Follow-up once the repository is on GitHub Pro or public: a `v*` tag ruleset
+and an `environment: release` with a required reviewer on the publish and
+release jobs.
+
+If a release fails after the push, the tag cannot be published again: fix the
+cause and release the next patch version. The runtime (agent/trainer) image is
+published the same way from stage S0, once its run profile is defined in
+sprut-contracts: one more entry in the target list of `release.yml`
+(`target: runtime`, checked by `scripts/check-image.sh`).
