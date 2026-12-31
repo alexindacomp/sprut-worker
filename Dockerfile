@@ -4,6 +4,7 @@
 #   docker build --build-arg VERSION=1.2.3 -t sprut-worker .
 #   docker run --rm --network none sprut-worker version
 #   docker build --target diagnostic --build-arg VERSION=1.2.3 -t sprut-worker-diagnostic .
+#   docker build --target cuda-smoke --build-arg VERSION=1.2.3 -t sprut-worker-cuda-smoke .
 #
 # Stages:
 #   deps     installs the hashed runtime locks (requirements/runtime.txt from
@@ -12,13 +13,18 @@
 #   dev      the dev/CI toolchain (requirements/dev.txt) used by scripts/dev.sh;
 #            never shipped
 #   hardened the base image without pip and setuid/setgid bits, with the
-#            unprivileged numeric user/group 65532 "sprut"; the start of both
-#            shipped images
+#            unprivileged numeric user/group 65532 "sprut"; the start of every
+#            shipped image
 #   diagnostic-src, diagnostic
 #            the diagnostic image of the smoke test (sprut-contracts
 #            docs/diagnostic-protocol.md): hardened + the standard-library
 #            diagnostic program, nothing else of the worker (no locks, no
 #            torch, grpc or protobuf); built only with --target diagnostic
+#   cuda-smoke-src, cuda-smoke-libs, cuda-smoke
+#            the CUDA smoke image (the same document, section 7): hardened + the
+#            CUDA build of torch (requirements/cuda-smoke.txt,
+#            requirements/pytorch-cuda.txt) + the smoke program; built only
+#            with --target cuda-smoke
 #   runtime  the image (default target, the last stage): hardened +
 #            /opt/sprut-worker/lib (root-owned, no group/other write), run as
 #            the user 65532
@@ -27,8 +33,9 @@
 # lock written by scripts/lock.sh: no sdist builds, no compiler, no credentials.
 # Each lock is installed from its own single index (--index-url, never an extra
 # index): pytorch-cpu.txt (torch and torchvision CPU builds only) from
-# https://download.pytorch.org/whl/cpu, every other lock from PyPI; no other
-# network access at build time. The image holds no model weights (.dockerignore
+# https://download.pytorch.org/whl/cpu, pytorch-cuda.txt (the CUDA build of
+# torch only) from the index it names itself, every other lock from PyPI; no
+# other network access at build time. The image holds no model weights (.dockerignore
 # admits only the sources and the locks).
 
 # Base pinned by digest (python:3.12.16-slim-trixie, image index); the same
@@ -141,6 +148,74 @@ LABEL org.opencontainers.image.title="sprut-worker-diagnostic" \
 USER 65532:65532
 WORKDIR /
 ENTRYPOINT ["/usr/local/bin/python3", "-I", "-m", "sprut_worker.diagnostic"]
+
+# The program of the CUDA smoke image: the package root, sprut_worker/cuda_smoke
+# and the stop handling it shares with the diagnostic program (program.py; not
+# its entry point). VERSION is written and the code compiled as in deps.
+FROM base AS cuda-smoke-src
+COPY src/sprut_worker/__init__.py /out/sprut_worker/__init__.py
+COPY src/sprut_worker/cuda_smoke /out/sprut_worker/cuda_smoke
+COPY src/sprut_worker/diagnostic/__init__.py src/sprut_worker/diagnostic/program.py \
+     /out/sprut_worker/diagnostic/
+ARG VERSION=0.0.0-dev
+RUN case "$VERSION" in \
+      ""|*[!0-9A-Za-z.+-]*) echo "invalid VERSION: $VERSION" >&2; exit 1 ;; \
+    esac \
+ && printf '"""Version of the worker; written by the image build."""\n\n__version__ = "%s"\n' "$VERSION" \
+      > /out/sprut_worker/_version.py \
+ && python -m compileall -q --invalidation-mode unchecked-hash /out/sprut_worker \
+ && chmod -R u=rwX,go=rX /out
+
+# The CUDA build of torch in the interpreter's own site-packages (python3 -I
+# uses no PYTHONPATH). Installed right here, not copied from another stage, so
+# the build never holds these gigabytes twice, and in a stage without sources
+# or VERSION, so it is rebuilt only when a lock or the base changes. pip comes
+# from the base image through a bind mount (hardened has none, and none stays);
+# the locks are bind mounts too. Two layers, one per lock and index; pip check
+# runs in the second, before the removals.
+# Removed in the layer that installs them, because this program never uses them:
+# triton (0.9 GB, only for torch.compile), the headers and static libraries for
+# building extensions, console scripts, man pages, and the .pth file of
+# setuptools. No other library is removed: cuDNN opens its parts by name at run
+# time, so what a GPU needs of it cannot be told from the link dependencies.
+FROM hardened AS cuda-smoke-libs
+RUN --mount=type=bind,from=base,source=/usr/local/lib/python3.12/site-packages,target=/run/pip \
+    --mount=type=bind,source=requirements/pytorch-cuda.txt,target=/run/pytorch-cuda.txt \
+    site=/usr/local/lib/python3.12/site-packages \
+ && index="$(sed -n 's|^    # from \(https://download\.pytorch\.org/whl/cu[0-9]\{3\}\)$|\1|p' /run/pytorch-cuda.txt)" \
+ && test -n "$index" \
+ && PYTHONPATH=/run/pip python -m pip install --quiet --disable-pip-version-check --no-cache-dir \
+      --require-hashes --no-deps --only-binary :all: \
+      --index-url "$index" --target "$site" -r /run/pytorch-cuda.txt \
+ && rm -rf "$site/bin" "$site/share" "$site/torch/include"
+RUN --mount=type=bind,from=base,source=/usr/local/lib/python3.12/site-packages,target=/run/pip \
+    --mount=type=bind,source=requirements/cuda-smoke.txt,target=/run/cuda-smoke.txt \
+    site=/usr/local/lib/python3.12/site-packages \
+ && PYTHONPATH=/run/pip python -m pip install --quiet --disable-pip-version-check --no-cache-dir \
+      --require-hashes --no-deps --only-binary :all: \
+      --index-url https://pypi.org/simple --target "$site" -r /run/cuda-smoke.txt \
+ && PYTHONPATH=/run/pip python -m pip check \
+ && rm -rf "$site/bin" "$site/share" "$site/distutils-precedence.pth" \
+      "$site/triton" "$site"/triton-*.dist-info \
+ && find "$site/nvidia" -type d -name include -prune -exec rm -rf {} + \
+ && find "$site/nvidia" -type f -name '*.a' -delete
+
+# The CUDA smoke image: as the diagnostic image above (user, entry point, no
+# CMD, VOLUME or HEALTHCHECK, /sprut/state, labels), plus the CUDA build of
+# torch. It sets no NVIDIA_* variable, and must not: the clients refuse one
+# (section 7.2 item 2), because it could widen the GPU selection.
+FROM cuda-smoke-libs AS cuda-smoke
+RUN install -d -o 65532 -g 65532 -m 0700 /sprut/state
+COPY --from=cuda-smoke-src /out/sprut_worker /usr/local/lib/python3.12/site-packages/sprut_worker
+ARG VERSION=0.0.0-dev
+LABEL org.opencontainers.image.title="sprut-worker-cuda-smoke" \
+      org.opencontainers.image.description="Sprut CUDA smoke image (one GPU, CUDA smoke protocol 1)" \
+      org.opencontainers.image.source="https://github.com/alexindacomp/sprut-worker" \
+      org.opencontainers.image.version="${VERSION}" \
+      io.github.alexindacomp.sprut-worker.cuda-smoke.protocol-version="1"
+USER 65532:65532
+WORKDIR /
+ENTRYPOINT ["/usr/local/bin/python3", "-I", "-m", "sprut_worker.cuda_smoke"]
 
 FROM hardened AS runtime
 # Root-owned and read-only for the worker user (modes normalised in deps).

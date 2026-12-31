@@ -80,8 +80,9 @@ jobs:
             exit 1
           fi
 
-  # The images (Dockerfile targets runtime, the default, and diagnostic): built
-  # and checked; only the release workflow (release.yml) pushes.
+  # The images (Dockerfile targets runtime, the default, and diagnostic; the
+  # CUDA smoke image has its own job below): built and checked; only the release
+  # workflow (release.yml) pushes.
   image:
     needs: checks
     runs-on: ubuntu-24.04
@@ -111,3 +112,29 @@ jobs:
       # reference verdict, and refused arguments.
       - name: diagnostic image checks (scripts/check-diagnostic-image.sh)
         run: scripts/check-diagnostic-image.sh sprut-worker-diagnostic:ci 0.0.0-ci
+
+  # The CUDA smoke image (Dockerfile target cuda-smoke) in its own job: it
+  # downloads and unpacks several GB of CUDA libraries. The checks need no GPU;
+  # the run on a real one is scripts/cuda-smoke-gpu.sh, by hand.
+  cuda-smoke-image:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: room on the runner's disk (scripts/ci-free-disk.sh)
+        run: scripts/ci-free-disk.sh
+
+      - name: docker build --target cuda-smoke
+        run: docker build --target cuda-smoke --build-arg VERSION=0.0.0-ci -t sprut-worker-cuda-smoke:ci .
+
+      # Image config (as the diagnostic image, no NVIDIA_* variable), filesystem,
+      # torch imports as the CUDA build and its libraries resolve, then a run
+      # with the cuda_smoke run profile without --gpus: the contracts'
+      # reference verdict must be cuda_device_failed; refused arguments.
+      - name: CUDA smoke image checks (scripts/check-cuda-smoke-image.sh)
+        run: scripts/check-cuda-smoke-image.sh sprut-worker-cuda-smoke:ci 0.0.0-ci

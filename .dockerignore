@@ -5,6 +5,8 @@
 !requirements/runtime.txt
 !requirements/dev.txt
 !requirements/pytorch-cpu.txt
+!requirements/cuda-smoke.txt
+!requirements/pytorch-cuda.txt
 !src/sprut/
 !src/sprut_worker/
 **/__pycache__

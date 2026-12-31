@@ -113,7 +113,15 @@ def _limit_verdict(name: str, value: dict[str, Any]) -> str:
     return "valid" if ok else "invalid"
 
 
-@vectors.parametrize_cases(LIMITS)
+@vectors.parametrize_cases(
+    LIMITS,
+    parked_cases={
+        "networkplan-firewall-above-limit": "NetworkPlan.firewall",
+        "command-peer-secret-16-bytes": "Command.peer_secret",
+        "command-peer-secret-absent": "Command.peer_secret",
+        "command-peer-secret-17-bytes": "Command.peer_secret",
+    },
+)
 def test_request_limits(case: dict[str, Any]) -> None:
     assert _limit_verdict(case["field"], case["value"]) == case["expected"]
 
@@ -151,7 +159,16 @@ def test_agent_attempt_actions(case: dict[str, Any]) -> None:
 # --- AttemptPlan: the agent's static subset -----------------------------------------------------
 
 
-@vectors.parametrize_cases(PLANS, key="agent_cases")
+@vectors.parametrize_cases(
+    PLANS,
+    key="agent_cases",
+    parked_cases={
+        "agent-secret-absent": "Command.peer_secret of a PrepareAttempt",
+        "agent-secret-short": "Command.peer_secret of a PrepareAttempt",
+        "agent-secret-all-zero": "Command.peer_secret of a PrepareAttempt",
+        "agent-rank0-rendezvous-not-own-tcpstore": "rank 0 refuses a foreign rendezvous",
+    },
+)
 def test_agent_attempt_plan_rules(case: dict[str, Any]) -> None:
     plan, agent = case["plan"], case["agent"]
     prefixes = tuple(p for p in map(cc.canonical_prefix, agent["allowed_prefixes"]) if p)
@@ -328,7 +345,13 @@ def _window(responders: ProbeResponders) -> dict[str, Any] | None:
     }
 
 
-@vectors.parametrize_cases(PROBES)
+@vectors.parametrize_cases(
+    PROBES,
+    parked_cases={
+        "probe-secret-absent": "Command.peer_secret of a NetworkProbe",
+        "probe-secret-long": "Command.peer_secret of a NetworkProbe",
+    },
+)
 def test_agent_probe_actions(case: dict[str, Any]) -> None:
     own_plan = collective_pb2.NetworkPlan()
     fill_message(case["own_plan"], own_plan)
@@ -529,6 +552,21 @@ COORDINATOR_ONLY = {
     ("collectives/attempt-plans.json", "cases"): (
         "the coordinator's full AttemptPlan validation; the agent's subset is agent_cases"
     ),
+    ("collectives/network-plans.json", "operator_prefix_cases"): (
+        "the coordinator's own configuration (operator_prefixes)"
+    ),
+    ("collectives/request-limits.json", "message_cases"): (
+        "bounds the coordinator checks on a received ReportAttemptRequest"
+    ),
+}
+# Vector files of contracts v0.11.0 for behaviour that is parked as a whole (sprut-worker#15);
+# each is listed as a skipped test below.
+PARKED_FILES = {
+    ("collectives/peer-auth.json", "secret_cases"): "Command.peer_secret",
+    ("collectives/peer-auth.json", "responder_cases"): "probe protocol version 2, responder",
+    ("collectives/peer-auth.json", "prober_cases"): "probe protocol version 2, prober",
+    ("node-registry/heartbeat-intervals.json", "cases"): "the clamped heartbeat interval",
+    ("node-registry/poll-pacing.json", "agent_cases"): "the agent's poll pacing",
 }
 # Replayed by the trainer (tests/trainer/test_vectors.py checks its own coverage).
 TRAINER_FILES = {
@@ -536,6 +574,22 @@ TRAINER_FILES = {
     "collectives/collective-checks.json",
     "collectives/latency-reports.json",
 }
+
+
+@pytest.mark.parametrize(
+    ("relative", "key"),
+    [
+        pytest.param(*source, id="-".join(source), marks=vectors.parked(what))
+        for source, what in PARKED_FILES.items()
+    ],
+)
+def test_the_vector_file_is_replayed(relative: str, key: str) -> None:
+    raise AssertionError(f"{relative} {key} has no runner")
+
+
+def test_the_parked_vector_files_exist() -> None:
+    for relative, key in PARKED_FILES:
+        assert vectors.load(relative)[key], relative
 
 
 def test_every_collectives_vector_file_is_replayed_or_coordinator_only() -> None:
@@ -554,7 +608,8 @@ def test_every_collectives_vector_file_is_replayed_or_coordinator_only() -> None
             continue
         keys = {k for k, v in vectors.load(relative).items() if isinstance(v, list)}
         for key in keys:
-            assert (relative, key) in covered or (relative, key) in COORDINATOR_ONLY, (
+            source = (relative, key)
+            assert source in covered or source in COORDINATOR_ONLY or source in PARKED_FILES, (
                 f"{relative} {key} is neither replayed nor coordinator-only"
             )
 

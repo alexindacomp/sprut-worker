@@ -12,7 +12,7 @@ silently without its vectors.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +23,11 @@ CONTRACTS_DIR = REPO_ROOT / "contracts"
 VECTORS_DIR = CONTRACTS_DIR / "test-vectors"
 
 Case = dict[str, Any]
+
+
+def parked(what: str) -> pytest.MarkDecorator:
+    """Skips what needs behaviour of contracts v0.11.0 that is parked until sprut-worker#15."""
+    return pytest.mark.skip(reason=f"parked until sprut-worker#15 (contracts v0.11.0): {what}")
 
 
 class VectorError(Exception):
@@ -61,7 +66,7 @@ def load(relative: str) -> dict[str, Any]:
     return data
 
 
-def _params(source: str, items: list[Case]) -> list[Any]:
+def _params(source: str, items: list[Case], parked_cases: Mapping[str, str]) -> list[Any]:
     seen: set[str] = set()
     params = []
     for item in items:
@@ -71,17 +76,24 @@ def _params(source: str, items: list[Case]) -> list[Any]:
         if name in seen:
             raise VectorError(f"{source}: duplicate case name {name!r}")
         seen.add(name)
-        params.append(pytest.param(item, id=name))
+        marks = (parked(parked_cases[name]),) if name in parked_cases else ()
+        params.append(pytest.param(item, id=name, marks=marks))
+    if unknown := parked_cases.keys() - seen:
+        raise VectorError(f"{source}: parked cases that do not exist: {sorted(unknown)}")
     return params
 
 
 def cases(
-    relative: str, key: str = "cases", where: Callable[[Case], bool] | None = None
+    relative: str,
+    key: str = "cases",
+    where: Callable[[Case], bool] | None = None,
+    parked_cases: Mapping[str, str] | None = None,
 ) -> list[Any]:
     """The cases under ``key`` of one vector file as pytest params (id = case name).
 
     ``where`` keeps only the cases it accepts; selecting nothing is an error,
     so a renamed member or a too narrow filter cannot pass vacuously.
+    ``parked_cases`` (name: what it needs) stay listed but are skipped (:func:`parked`).
     """
     items = load(relative).get(key)
     if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
@@ -89,7 +101,7 @@ def cases(
     selected = [i for i in items if where is None or where(i)]
     if not selected:
         raise VectorError(f"{relative}: no cases selected under {key!r}")
-    return _params(relative, selected)
+    return _params(relative, selected, parked_cases or {})
 
 
 def parametrize_cases(
@@ -97,9 +109,10 @@ def parametrize_cases(
     key: str = "cases",
     where: Callable[[Case], bool] | None = None,
     argname: str = "case",
+    parked_cases: Mapping[str, str] | None = None,
 ) -> pytest.MarkDecorator:
     """``pytest.mark.parametrize`` over :func:`cases`; the test gets one case dict."""
-    return pytest.mark.parametrize(argname, cases(relative, key, where))
+    return pytest.mark.parametrize(argname, cases(relative, key, where, parked_cases))
 
 
 def files(directory: str) -> list[Any]:
@@ -108,4 +121,4 @@ def files(directory: str) -> list[Any]:
     names = sorted(p.name for p in path.glob("*.json"))
     if not names:
         raise VectorError(f"{directory}: no vector files")
-    return _params(directory, [load(f"{directory}/{n}") for n in names])
+    return _params(directory, [load(f"{directory}/{n}") for n in names], {})

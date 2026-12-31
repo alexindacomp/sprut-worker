@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from sprut_worker.trainer import contract as c
-from tests.conformance.vectors import CONTRACTS_DIR
+from tests.conformance.vectors import CONTRACTS_DIR, parked
 
 
 @pytest.fixture(scope="module")
@@ -99,9 +99,15 @@ def test_status_table(registry: dict[str, Any]) -> None:
     assert table["count_reason_code"] == c.STATUS_COUNT_REASON
 
 
+@parked("failure hello_auth_failed")
+def test_the_failure_of_an_unauthenticated_first_message() -> None:
+    assert c.FAILURES["hello_auth_failed"] == "PEER_AUTH_FAILED"
+
+
 def test_failures(registry: dict[str, Any]) -> None:
     assert {f["detected"]: f["reason_code"] for f in registry["failures"]} == {
-        name: str(reason) for name, reason in c.FAILURES.items()
+        **{name: str(reason) for name, reason in c.FAILURES.items()},
+        "hello_auth_failed": "PEER_AUTH_FAILED",  # parked: sprut-worker#15
     }
 
 

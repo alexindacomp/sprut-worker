@@ -16,8 +16,15 @@
 #   requirements/pytorch-cpu.txt  those two packages alone, from the PyTorch CPU
 #                                 index; image and dev container install it next
 #                                 to runtime.txt / dev.txt
+#   requirements/pytorch-cuda.in  generated from pyproject.toml: the exact torch
+#                                 +cu<NNN> pin of [dependency-groups] cuda-smoke
+#   requirements/pytorch-cuda.txt torch alone, from the PyTorch index of that
+#                                 variant (https://download.pytorch.org/whl/cu<NNN>)
+#   requirements/cuda-smoke.txt   everything that torch build depends on (the
+#                                 CUDA libraries of NVIDIA included), from PyPI;
+#                                 the CUDA smoke image installs these two only
 #
-# Two indexes, never mixed (no dependency confusion):
+# One index per lock, never mixed (no dependency confusion):
 # - PyPI (https://pypi.org/simple) is the only index for every package except
 #   torch and torchvision. runtime.txt and dev.txt are resolved with it as the
 #   default index, and every package in them must be annotated "from" PyPI
@@ -29,10 +36,15 @@
 #   Their dependencies (filelock, sympy, numpy, pillow, ...) still come from
 #   PyPI. pytorch-cpu.txt is compiled with that index as its only index and
 #   --no-deps; its pins must be exact +cpu builds.
+# - The PyTorch CUDA index is used in the same way for one package, the torch of
+#   the CUDA smoke image: explicit in a throwaway project (scripts/pytorch_pins.py
+#   cuda) that resolves its dependencies from PyPI, and the only index of
+#   pytorch-cuda.txt.
 # The full resolution (torch's dependencies included) happens in runtime.txt
 # and dev.txt; --no-emit-package leaves the two PyTorch packages out of them, so
-# every install reads each lock from exactly one index (Dockerfile). No lock may
-# contain a CUDA package (nvidia-*, cuda-*, triton).
+# every install reads each lock from exactly one index (Dockerfile). No lock but
+# the two of the CUDA smoke image may contain a CUDA package (nvidia-*, cuda-*,
+# triton).
 #
 # uv itself is installed from requirements/tools.txt with --require-hashes.
 # Every lock carries the sha256 of every file the index has for each pinned
@@ -77,9 +89,15 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e UV_NO_CACHE=1 \
     "${compile[@]}" pyproject.toml "${no_torch[@]}" -o requirements/runtime.txt
     "${compile[@]}" pyproject.toml --group dev -c requirements/runtime.txt \
       "${no_torch[@]}" -o requirements/dev.txt
-    python scripts/pytorch_pins.py "$pytorch" requirements/pytorch-cpu.in
+    python scripts/pytorch_pins.py cpu "$pytorch" requirements/pytorch-cpu.in
     "${common[@]}" --index-url "$pytorch" --no-deps requirements/pytorch-cpu.in \
       -o requirements/pytorch-cpu.txt
+    mkdir /tmp/cuda-smoke
+    pytorch_cuda="$(python scripts/pytorch_pins.py cuda requirements/pytorch-cuda.in /tmp/cuda-smoke)"
+    "${compile[@]}" /tmp/cuda-smoke/pyproject.toml --no-emit-package torch \
+      -o requirements/cuda-smoke.txt
+    "${common[@]}" --index-url "$pytorch_cuda" --no-deps requirements/pytorch-cuda.in \
+      -o requirements/pytorch-cuda.txt
 
     # Every package of a lock comes from that lock'"'"'s index only.
     check() {
@@ -94,8 +112,15 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e UV_NO_CACHE=1 \
     check requirements/runtime.txt "$pypi"
     check requirements/dev.txt "$pypi"
     check requirements/pytorch-cpu.txt "$pytorch"
-    if grep -qiE "^(nvidia-|cuda-|triton)" requirements/*.txt; then
-      echo "lock: a CUDA package is in a lock (the image is CPU-only)" >&2
-      exit 1
-    fi
+    check requirements/cuda-smoke.txt "$pypi"
+    check requirements/pytorch-cuda.txt "$pytorch_cuda"
+    for lock in requirements/*.txt; do
+      case "$lock" in
+        requirements/cuda-smoke.txt | requirements/pytorch-cuda.txt) continue ;;
+      esac
+      if grep -qiE "^(nvidia-|cuda-|triton|torch.*[+]cu)" "$lock"; then
+        echo "lock: a CUDA package is in $lock (only the CUDA smoke image has any)" >&2
+        exit 1
+      fi
+    done
   ' lock ${args[@]+"${args[@]}"}

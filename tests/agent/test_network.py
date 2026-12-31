@@ -37,6 +37,7 @@ from sprut_worker.agent.network import (
     probe_request_line,
 )
 from tests.agent.manual_clock import ManualClock
+from tests.conformance import vectors
 
 ROUND = "c0000000-0000-4000-8000-000000000001"
 ME = "11111111-1111-4111-8111-111111111111"
@@ -448,14 +449,20 @@ def _plan(system: FakeSystem, backend: str = "docker_engine") -> Any:
     )
 
 
+@vectors.parked("NetworkPlan.firewall")
+def test_hash_of_the_contract_example() -> None:
+    assert network_plan_hash(_plan(FakeSystem())) == (
+        "02d0cc559c2b992d4bc97d39e9e3c7187f4fd81408900fdd780f0e06659bcd75"
+    )
+
+
 def test_network_plan_of_the_linux_host_network_is_the_contract_example() -> None:
     plan = _plan(FakeSystem())
 
     assert isinstance(plan, collective_pb2.NetworkPlan)
-    # The JSON form of vector own_plan (agent-probe-actions) and its hash.
-    assert network_plan_hash(plan) == (
-        "02d0cc559c2b992d4bc97d39e9e3c7187f4fd81408900fdd780f0e06659bcd75"
-    )
+    # The JSON form of vector own_plan; reporting ``firewall`` is parked (sprut-worker#15).
+    example = vectors.load("collectives/agent-probe-actions.json")["cases"][0]["own_plan"]
+    assert message_document(plan, "network_plan") == {**example, "firewall": []}
     own = OwnPlan.from_plan(plan)
     assert own.listen == (("192.168.1.11", 29500), ("192.168.1.11", 40000))
     assert own.tcpstore_bind_ip == "192.168.1.11"

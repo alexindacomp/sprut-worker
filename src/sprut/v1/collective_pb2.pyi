@@ -79,8 +79,9 @@ class _WslNetworkingModeEnumTypeWrapper(_enum_type_wrapper._EnumTypeWrapper[_Wsl
 class WslNetworkingMode(_WslNetworkingMode, metaclass=_WslNetworkingModeEnumTypeWrapper):
     """Effective WSL2 networking mode of the Sprut distribution (CR01
     networkingMode). JSON form: "unspecified", "nat", "mirrored". Required and
-    explicit (NAT or MIRRORED) for ENGINE_WSL2, UNSPECIFIED for ENGINE_LINUX.
-    There is no default: which mode a Windows node uses is owner question Q14.
+    explicit for ENGINE_WSL2, UNSPECIFIED for ENGINE_LINUX; there is no default.
+    0.11.0 (owner decision Q14, sprut-contracts#24 item 1): a Windows node uses
+    MIRRORED; a plan stating NAT is REJECTED (wsl_mode_nat_refused).
     """
 
 WSL_NETWORKING_MODE_UNSPECIFIED: WslNetworkingMode.ValueType  # 0
@@ -158,6 +159,47 @@ ENDPOINT_PURPOSE_GLOO: EndpointPurpose.ValueType  # 3
 """The Gloo listeners of the trainer (GLOO_SOCKET_IFNAME)."""
 Global___EndpointPurpose: _TypeAlias = EndpointPurpose  # noqa: Y015
 
+class _FirewallStatus:
+    ValueType = _typing.NewType("ValueType", _builtins.int)
+    V: _TypeAlias = ValueType  # noqa: Y015
+
+class _FirewallStatusEnumTypeWrapper(_enum_type_wrapper._EnumTypeWrapper[_FirewallStatus.ValueType], _builtins.type):
+    DESCRIPTOR: _descriptor.EnumDescriptor
+    FIREWALL_STATUS_UNSPECIFIED: _FirewallStatus.ValueType  # 0
+    FIREWALL_STATUS_OK: _FirewallStatus.ValueType  # 1
+    """A rule admits TCP to the purpose's ports only from sources inside
+    allowed_prefixes, on no public interface or profile.
+    """
+    FIREWALL_STATUS_MISSING: _FirewallStatus.ValueType  # 2
+    """No rule admits the purpose's ports."""
+    FIREWALL_STATUS_TOO_BROAD: _FirewallStatus.ValueType  # 3
+    """A rule admits them from a source outside allowed_prefixes (any address,
+    a public range) or on a public interface or profile.
+    """
+    FIREWALL_STATUS_UNKNOWN: _FirewallStatus.ValueType  # 4
+    """The client could not read the rules."""
+
+class FirewallStatus(_FirewallStatus, metaclass=_FirewallStatusEnumTypeWrapper):
+    """Result of the host client's check of the inbound firewall rules for one
+    purpose (docs/collectives.md 3.4). JSON form: "ok", "missing",
+    "too_broad", "unknown".
+    """
+
+FIREWALL_STATUS_UNSPECIFIED: FirewallStatus.ValueType  # 0
+FIREWALL_STATUS_OK: FirewallStatus.ValueType  # 1
+"""A rule admits TCP to the purpose's ports only from sources inside
+allowed_prefixes, on no public interface or profile.
+"""
+FIREWALL_STATUS_MISSING: FirewallStatus.ValueType  # 2
+"""No rule admits the purpose's ports."""
+FIREWALL_STATUS_TOO_BROAD: FirewallStatus.ValueType  # 3
+"""A rule admits them from a source outside allowed_prefixes (any address,
+a public range) or on a public interface or profile.
+"""
+FIREWALL_STATUS_UNKNOWN: FirewallStatus.ValueType  # 4
+"""The client could not read the rules."""
+Global___FirewallStatus: _TypeAlias = FirewallStatus  # noqa: Y015
+
 class _ProbeOutcome:
     ValueType = _typing.NewType("ValueType", _builtins.int)
     V: _TypeAlias = ValueType  # noqa: Y015
@@ -177,10 +219,15 @@ class _ProbeOutcomeEnumTypeWrapper(_enum_type_wrapper._EnumTypeWrapper[_ProbeOut
     """A reply from another node or round, or a malformed reply (e.g. a port
     forwarded to the wrong container).
     """
+    PROBE_OUTCOME_AUTH_FAILED: _ProbeOutcome.ValueType  # 6
+    """0.11.0 (sprut-contracts#24 item 5): a reply naming this round and the
+    target whose MAC is missing, malformed or wrong (forged, replayed with an
+    old nonce, another round's secret). Fails the path like WRONG_PEER.
+    """
 
 class ProbeOutcome(_ProbeOutcome, metaclass=_ProbeOutcomeEnumTypeWrapper):
     """Result of one probed path. JSON form: "reachable", "refused", "timeout",
-    "no_route", "wrong_peer".
+    "no_route", "wrong_peer", "auth_failed".
     """
 
 PROBE_OUTCOME_UNSPECIFIED: ProbeOutcome.ValueType  # 0
@@ -195,6 +242,11 @@ PROBE_OUTCOME_NO_ROUTE: ProbeOutcome.ValueType  # 4
 PROBE_OUTCOME_WRONG_PEER: ProbeOutcome.ValueType  # 5
 """A reply from another node or round, or a malformed reply (e.g. a port
 forwarded to the wrong container).
+"""
+PROBE_OUTCOME_AUTH_FAILED: ProbeOutcome.ValueType  # 6
+"""0.11.0 (sprut-contracts#24 item 5): a reply naming this round and the
+target whose MAC is missing, malformed or wrong (forged, replayed with an
+old nonce, another round's secret). Fails the path like WRONG_PEER.
 """
 Global___ProbeOutcome: _TypeAlias = ProbeOutcome  # noqa: Y015
 
@@ -351,8 +403,10 @@ class NetworkEndpoint(_message.Message):
     port (a free port inside the range that the probe responder binds).
     """
     port_range_first: _builtins.int
-    """GLOO only: the port range the Gloo listeners use (the worker network
-    namespace's ephemeral range); 0 for other purposes.
+    """GLOO only: the port range the Gloo listeners use: the OS ephemeral range
+    (net.ipv4.ip_local_port_range) of the network namespace the trainer runs
+    in (Linux: the host's; WSL2 mirrored: the WSL kernel's), read and
+    recorded as it is, never narrowed host-wide; 0 for other purposes.
     """
     port_range_last: _builtins.int
     @_builtins.property
@@ -437,6 +491,7 @@ class NetworkPlan(_message.Message):
     ENDPOINTS_FIELD_NUMBER: _builtins.int
     ALLOWED_PREFIXES_FIELD_NUMBER: _builtins.int
     ROUTES_FIELD_NUMBER: _builtins.int
+    FIREWALL_FIELD_NUMBER: _builtins.int
     schema_version: _builtins.int
     """Major version of this structure; 1. Another value: REJECTED with
     VERSION_MISMATCH.
@@ -466,6 +521,14 @@ class NetworkPlan(_message.Message):
     def routes(self) -> _containers.RepeatedCompositeFieldContainer[Global___NetworkRoute]:
         """One route per allowed prefix."""
 
+    @_builtins.property
+    def firewall(self) -> _containers.RepeatedCompositeFieldContainer[Global___FirewallCheck]:
+        """0.11.0 (sprut-contracts#24 item 4): the host client's firewall check, one
+        entry per probed purpose (TCPSTORE, GLOO). Informational for the
+        coordinator; part of plan_hash, so a fixed firewall gives a new plan and
+        a new preflight round.
+        """
+
     def __init__(
         self,
         *,
@@ -478,14 +541,40 @@ class NetworkPlan(_message.Message):
         endpoints: _abc.Iterable[Global___NetworkEndpoint] | None = ...,
         allowed_prefixes: _abc.Iterable[_builtins.str] | None = ...,
         routes: _abc.Iterable[Global___NetworkRoute] | None = ...,
+        firewall: _abc.Iterable[Global___FirewallCheck] | None = ...,
     ) -> None: ...
     _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["allowed_prefixes", b"allowed_prefixes", "backend", b"backend", "boot_id", b"boot_id", "endpoints", b"endpoints", "gloo_interface", b"gloo_interface", "node_id", b"node_id", "routes", b"routes", "schema_version", b"schema_version", "wsl_networking_mode", b"wsl_networking_mode"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["allowed_prefixes", b"allowed_prefixes", "backend", b"backend", "boot_id", b"boot_id", "endpoints", b"endpoints", "firewall", b"firewall", "gloo_interface", b"gloo_interface", "node_id", b"node_id", "routes", b"routes", "schema_version", b"schema_version", "wsl_networking_mode", b"wsl_networking_mode"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
     def WhichOneof(self, oneof_group: _Never) -> None: ...
 
 Global___NetworkPlan: _TypeAlias = NetworkPlan  # noqa: Y015
+
+@_typing.final
+class FirewallCheck(_message.Message):
+    """One firewall check result of a NetworkPlan."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    PURPOSE_FIELD_NUMBER: _builtins.int
+    STATUS_FIELD_NUMBER: _builtins.int
+    purpose: Global___EndpointPurpose.ValueType
+    """TCPSTORE (its port) or GLOO (the probe port and the Gloo port range)."""
+    status: Global___FirewallStatus.ValueType
+    def __init__(
+        self,
+        *,
+        purpose: Global___EndpointPurpose.ValueType = ...,
+        status: Global___FirewallStatus.ValueType = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["purpose", b"purpose", "status", b"status"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___FirewallCheck: _TypeAlias = FirewallCheck  # noqa: Y015
 
 @_typing.final
 class ReportNetworkPlanRequest(_message.Message):
@@ -1007,7 +1096,10 @@ class AbortAttempt(_message.Message):
     run_id: _builtins.str
     attempt_id: _builtins.str
     reason_code: _builtins.str
-    """Why the attempt is aborted."""
+    """Why the attempt is aborted (the attempt's first reason; 0.11.0:
+    OPERATOR_CANCELLED after OperatorService.CancelAttempt). The agent handles
+    every reason the same way.
+    """
     def __init__(
         self,
         *,
@@ -1208,7 +1300,15 @@ class ReportAttemptRequest(_message.Message):
     reason_code: _builtins.str
     """Required for REJECTED and FAILED; empty otherwise."""
     plan_digest: _builtins.str
-    """PREPARED: the plan digest the agent recomputed."""
+    """The attempt's plan digest as the agent knows it: PREPARED the digest it
+    recomputed; every other status the digest of the PrepareAttempt or
+    StartAttempt it received for the attempt; empty only on ABORTED from an
+    agent that never received one, or whose boot_id changed since its last
+    recorded report of the attempt other than ABORTED. 0.11.0 (sprut-contracts#26 SEC-3): a
+    non-empty digest is compared on every status; PREPARED with another
+    digest aborts the attempt (PLAN_CONFLICT), any other status with another
+    digest is INVALID_ARGUMENT and changes nothing.
+    """
     failed_seq: _builtins.int
     """FAILED: sequence number of the operation during which the failure was
     detected; 0 when none ran.

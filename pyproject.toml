@@ -5,8 +5,8 @@
 # the locked runtime dependencies, and the dev container runs the tools on the
 # bind-mounted tree (pytest pythonpath, mypy mypy_path). The dependency lists
 # below are the input of scripts/lock.sh, which writes the hashed locks
-# requirements/runtime.txt and requirements/dev.txt; nothing is installed from
-# this file directly.
+# requirements/runtime.txt, requirements/dev.txt and the locks of the CUDA smoke
+# image; nothing is installed from this file directly.
 
 [project]
 name = "sprut-worker"
@@ -28,7 +28,8 @@ dependencies = [
     # torch/torchvision release pair, pinned exactly with the +cpu local
     # version: both come only from the PyTorch CPU index (tool.uv.sources
     # below), every other package only from PyPI (scripts/lock.sh). No CUDA
-    # build and no nvidia-* packages in this image (GPU image: sprut-contracts#16).
+    # build and no nvidia-* packages in this image (the CUDA smoke image has its
+    # own locks: dependency group cuda-smoke below).
     "torch==2.14.1+cpu",
     "torchvision==0.29.1+cpu",
 ]
@@ -56,6 +57,16 @@ dev = [
     "ruff>=0.17.6",
     "types-grpcio>=1.85.0",
     "types-protobuf>=7.35.1",
+]
+# The CUDA smoke image (Dockerfile target cuda-smoke) only; never installed next
+# to the +cpu build above. This one pin chooses the CUDA variant: its local
+# version +cu<NNN> also names the only index torch comes from
+# (https://download.pytorch.org/whl/cu<NNN>; scripts/lock.sh, Dockerfile). To
+# change the variant edit it and run scripts/lock.sh (README, "CUDA smoke
+# image": the supported drivers and GPUs change with it). Keep the version
+# equal to the +cpu pin, which is what the tests run.
+cuda-smoke = [
+    "torch==2.14.1+cu130",
 ]
 
 [tool.ruff]

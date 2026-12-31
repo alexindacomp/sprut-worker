@@ -75,7 +75,8 @@ class NodeRegistryServiceStub:
     """The node has released its resources and leaves; the record goes OFFLINE."""
     ListNodes: _grpc.UnaryUnaryMultiCallable[_registry_pb2.ListNodesRequest, _registry_pb2.ListNodesResponse]
     """Read-only snapshot of the records, one page at a time (safe to repeat).
-    Operator certificates only.
+    Operator certificates only. 0.11.0: the mutating operator actions are in
+    OperatorService (operator.proto).
     """
 
 @_typing.type_check_only
@@ -109,7 +110,8 @@ class NodeRegistryServiceAsyncStub(NodeRegistryServiceStub):
     """The node has released its resources and leaves; the record goes OFFLINE."""
     ListNodes: _aio.UnaryUnaryMultiCallable[_registry_pb2.ListNodesRequest, _registry_pb2.ListNodesResponse]  # type: ignore[assignment]
     """Read-only snapshot of the records, one page at a time (safe to repeat).
-    Operator certificates only.
+    Operator certificates only. 0.11.0: the mutating operator actions are in
+    OperatorService (operator.proto).
     """
 
 class NodeRegistryServiceServicer(metaclass=_abc_1.ABCMeta):
@@ -188,7 +190,8 @@ class NodeRegistryServiceServicer(metaclass=_abc_1.ABCMeta):
         context: _ServicerContext,
     ) -> _typing.Union[_registry_pb2.ListNodesResponse, _abc.Awaitable[_registry_pb2.ListNodesResponse]]:
         """Read-only snapshot of the records, one page at a time (safe to repeat).
-        Operator certificates only.
+        Operator certificates only. 0.11.0: the mutating operator actions are in
+        OperatorService (operator.proto).
         """
 
 def add_NodeRegistryServiceServicer_to_server(servicer: NodeRegistryServiceServicer, server: _typing.Union[_grpc.Server, _aio.Server]) -> None: ...

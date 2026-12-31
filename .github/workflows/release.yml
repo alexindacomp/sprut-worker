@@ -65,7 +65,7 @@ jobs:
           echo "version=${TAG#v}" >>"$GITHUB_OUTPUT"
 
   # The same gates as CI (.github/workflows/ci.yml): contracts tag, lint, type
-  # check, tests, codegen, locks, both images built and checked.
+  # check, tests, codegen, locks, every image built and checked.
   ci:
     needs: tag
     uses: ./.github/workflows/ci.yml
@@ -78,12 +78,15 @@ jobs:
   publish:
     needs: [tag, ci]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # The CUDA smoke image: a push and a pull of several GB and two rounds of checks.
+    timeout-minutes: 90
     permissions:
       contents: read
       packages: write
     strategy:
-      fail-fast: true
+      # A failing image never cancels another one between its push and its record:
+      # "Re-run failed jobs" then finishes the release of the same version.
+      fail-fast: false
       matrix:
         include:
           # S0 adds the runtime (agent/trainer) image here once its run
@@ -96,6 +99,10 @@ jobs:
             tag_suffix: -diagnostic
             purpose: diagnostic
             check: scripts/check-diagnostic-image.sh
+          - target: cuda-smoke
+            tag_suffix: -cuda-smoke
+            purpose: cuda_smoke
+            check: scripts/check-cuda-smoke-image.sh
     env:
       VERSION: ${{ needs.tag.outputs.version }}
       TARGET: ${{ matrix.target }}
@@ -107,6 +114,10 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+
+      - name: room on the runner's disk (scripts/ci-free-disk.sh)
+        if: matrix.target == 'cuda-smoke'
+        run: scripts/ci-free-disk.sh
 
       - name: docker build (linux/amd64, no attestations)
         run: >-

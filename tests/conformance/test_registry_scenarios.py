@@ -12,8 +12,8 @@ event's RPC with the vector's expected result and the agent's requests and
 outcome are checked. Node ids, boot ids and fingerprints of the vectors are
 labels; the agent uses its own identity.
 
-Not agent side (skipped with the reason): ``list`` (operator RPC) and
-``enqueue_profile`` (coordinator-internal), calls under an identity the agent
+Not agent side (skipped with the reason): ``list`` and ``enqueue_profile``
+(operator RPCs), ``coordinator_restart`` (no RPC), calls under an identity the agent
 never presents (no certificate, an operator certificate, another node's or
 another certificate of its node_id), and requests the agent never builds
 (another schema_version, a report of a command it was not delivered or with
@@ -94,7 +94,9 @@ def _skip_reason(scenario: dict[str, Any], index: int) -> str | None:
     if kind == "list":
         return "coordinator side: ListNodes is an operator RPC; the agent never calls it"
     if kind == "enqueue_profile":
-        return "coordinator side: enqueue_profile is coordinator-internal (no RPC)"
+        return "coordinator side: EnqueueProfile is an operator RPC; the agent never calls it"
+    if kind == "coordinator_restart":
+        return "coordinator side: its own restart; the agent only sees the answers after it"
     if kind == "register" and event.get("schema_version", 1) != CAPABILITIES_SCHEMA_VERSION:
         return f"the agent sends NodeCapabilities schema_version {CAPABILITIES_SCHEMA_VERSION}"
     if "peer" in event:
@@ -170,11 +172,12 @@ def test_every_scenario_has_agent_side_events() -> None:
 # Pinned classification of node-registry/scenarios.json (#4 QR-1): a classifier change or a
 # vector change that replays fewer events (or skips more for one reason) fails here and is
 # reviewed, instead of passing quietly as more skips.
-REPLAYED_EVENTS: Final = 123
+REPLAYED_EVENTS: Final = 144
 SKIPPED_EVENTS: Final = {
     "another certificate of the node_id: the agent has one node certificate": 2,
-    "coordinator side: ListNodes is an operator RPC; the agent never calls it": 26,
-    "coordinator side: enqueue_profile is coordinator-internal (no RPC)": 23,
+    "coordinator side: EnqueueProfile is an operator RPC; the agent never calls it": 40,
+    "coordinator side: ListNodes is an operator RPC; the agent never calls it": 33,
+    "coordinator side: its own restart; the agent only sees the answers after it": 2,
     "no usable identity: the agent always presents its mounted node certificate": 1,
     "operator certificate: the agent holds only its node certificate": 9,
     "the agent reports only commands delivered to it, with the delivered digest": 4,

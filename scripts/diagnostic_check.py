@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Helper of scripts/check-diagnostic-image.sh: everything it takes from the pinned contracts.
 
+scripts/cuda_smoke_check.py loads it for what both images share (ImageSpec, expand_options,
+image_config, observed_image, observed_container, labels, volume_options).
+
 Standard library only; runs on the host (python3 -I), never inside the image it checks. The
 options, names, labels and limits come from contracts/registry (run-profiles.json, profile
 ``diagnostic``; diagnostic-protocol.json; ownership.json), so a change there that the image or
@@ -23,6 +26,8 @@ import json
 import re
 import secrets
 import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -30,15 +35,34 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACTS = ROOT / "contracts"
 
-# The diagnostic image (Dockerfile target diagnostic).
-ENTRYPOINT = ["/usr/local/bin/python3", "-I", "-m", "sprut_worker.diagnostic"]
 WORKING_DIR = "/"
 PLATFORM = ("linux", "amd64")
-TITLE = "sprut-worker-diagnostic"
 SOURCE = "https://github.com/alexindacomp/sprut-worker"
-PROTOCOL_LABEL = "io.github.alexindacomp.sprut-worker.diagnostic.protocol-version"
 # The ownership label "profile" of the throwaway check resources: not a client profile name.
 CHECK_PROFILE = "sprut-worker-check"
+
+
+@dataclass(frozen=True)
+class ImageSpec:
+    """What the config of one of the two smoke images must hold."""
+
+    protocol: str  # its file in contracts/registry
+    module: str
+    title: str
+    protocol_label: str
+
+    @property
+    def entrypoint(self) -> list[str]:
+        return ["/usr/local/bin/python3", "-I", "-m", self.module]
+
+
+# The diagnostic image (Dockerfile target diagnostic).
+DIAGNOSTIC = ImageSpec(
+    protocol="registry/diagnostic-protocol.json",
+    module="sprut_worker.diagnostic",
+    title="sprut-worker-diagnostic",
+    protocol_label="io.github.alexindacomp.sprut-worker.diagnostic.protocol-version",
+)
 
 
 class CheckError(Exception):
@@ -49,11 +73,11 @@ def _json(relative: str) -> Any:
     return json.loads((CONTRACTS / relative).read_text(encoding="utf-8"))
 
 
-def _profile() -> dict[str, Any]:
+def run_profile(profile_id: str) -> dict[str, Any]:
     profiles = _json("registry/run-profiles.json")["profiles"]
-    profile = next((p for p in profiles if p["id"] == "diagnostic"), None)
+    profile = next((p for p in profiles if p["id"] == profile_id), None)
     if not isinstance(profile, dict):
-        raise CheckError("registry/run-profiles.json has no diagnostic profile")
+        raise CheckError(f"registry/run-profiles.json has no {profile_id} profile")
     return profile
 
 
@@ -62,7 +86,7 @@ def _parameters() -> dict[str, str]:
 
 
 def _protocol() -> dict[str, Any]:
-    data: dict[str, Any] = _json("registry/diagnostic-protocol.json")
+    data: dict[str, Any] = _json(DIAGNOSTIC.protocol)
     return data
 
 
@@ -109,16 +133,20 @@ def volume_options() -> list[str]:
 
 
 def create_options(volume: str, mode: str) -> list[str]:
-    """``docker create`` options: every docker_run_options group of the profile with its limits and
-    run parameters substituted, then the labels of other_options (--detach is docker run only,
-    docs/diagnostic-protocol.md section 2)."""
+    """``docker create`` options of the diagnostic profile for one run."""
     state = _protocol()["state"]
     _matches(state["volume_name_pattern"], volume, "volume name")
     name = _matches(state["container_name_pattern"], f"{volume}-{mode}", "container name")
-    profile, patterns = _profile(), _parameters()
-    values = dict(profile["limits"])
-    values["state_mount"] = f"type=volume,source={volume},target={state['mount_target']}"
-    values["container_name"] = name
+    mount = f"type=volume,source={volume},target={state['mount_target']}"
+    return expand_options(run_profile("diagnostic"), {"state_mount": mount, "container_name": name})
+
+
+def expand_options(profile: dict[str, Any], parameters: Mapping[str, str]) -> list[str]:
+    """``docker create`` options: every docker_run_options group of the profile with its limits and
+    run parameters substituted, then the labels of other_options (--detach is docker run only,
+    docs/diagnostic-protocol.md section 2)."""
+    patterns = _parameters()
+    values = {**profile["limits"], **parameters}
     options: list[str] = []
     for group in profile["docker_run_options"]:
         for token in group:
@@ -128,7 +156,7 @@ def create_options(volume: str, mode: str) -> list[str]:
                 continue
             key = placeholder.group(1)
             if key not in values:
-                raise CheckError(f"no value for {token} of the diagnostic profile")
+                raise CheckError(f"no value for {token} of the {profile['id']} profile")
             options.append(_matches(patterns[key], values[key], key))
     for group in profile["other_options"]:
         if group == ["--detach"]:
@@ -140,13 +168,13 @@ def create_options(volume: str, mode: str) -> list[str]:
     return options
 
 
-def image_config(inspect: Any, version: str) -> list[str]:
+def image_config(inspect: Any, version: str, spec: ImageSpec = DIAGNOSTIC) -> list[str]:
     """Section 2.1 rule 1 and section 4 on ``docker image inspect``; returns what was checked."""
     if not isinstance(inspect, list) or len(inspect) != 1:
         raise CheckError("expected the inspect of exactly one image")
     image = inspect[0]
     config = image.get("Config") or {}
-    proto, namespace = _protocol(), _ownership()["label_namespace"] + "."
+    proto, namespace = _json(spec.protocol), _ownership()["label_namespace"] + "."
     found = []
     if config.get("User") != proto["image_user"]:
         raise CheckError(f"User is {config.get('User')!r}, expected {proto['image_user']!r}")
@@ -157,11 +185,11 @@ def image_config(inspect: Any, version: str) -> list[str]:
         raise CheckError("the image declares a HEALTHCHECK")
     found.append("no VOLUME, no HEALTHCHECK")
     entrypoint = config.get("Entrypoint")
-    if entrypoint != ENTRYPOINT or not entrypoint[0].startswith("/"):
-        raise CheckError(f"Entrypoint is {entrypoint!r}, expected {ENTRYPOINT!r}")
+    if entrypoint != spec.entrypoint:
+        raise CheckError(f"Entrypoint is {entrypoint!r}, expected {spec.entrypoint!r}")
     if config.get("Cmd"):
         raise CheckError(f"the image has a CMD {config['Cmd']!r}")
-    found.append(f"exec-form ENTRYPOINT {ENTRYPOINT}, no CMD")
+    found.append(f"exec-form ENTRYPOINT {spec.entrypoint}, no CMD")
     if config.get("WorkingDir") != WORKING_DIR:
         raise CheckError(f"WorkingDir is {config.get('WorkingDir')!r}, expected {WORKING_DIR!r}")
     env = config.get("Env") or []
@@ -173,10 +201,10 @@ def image_config(inspect: Any, version: str) -> list[str]:
     if sprut:
         raise CheckError(f"labels in the Sprut namespace {namespace}: {sprut}")
     expected = {
-        "org.opencontainers.image.title": TITLE,
+        "org.opencontainers.image.title": spec.title,
         "org.opencontainers.image.source": SOURCE,
         "org.opencontainers.image.version": version,
-        PROTOCOL_LABEL: str(proto["protocol_version"]),
+        spec.protocol_label: str(proto["protocol_version"]),
     }
     for key, value in expected.items():
         if image_labels.get(key) != value:
@@ -197,7 +225,7 @@ def _map(value: Any) -> Any:
     return {} if value is None else value
 
 
-def _observed_image(image: dict[str, Any]) -> dict[str, Any]:
+def observed_image(image: dict[str, Any]) -> dict[str, Any]:
     config = image.get("Config") or {}
     health = config.get("Healthcheck")
     return {
@@ -211,7 +239,7 @@ def _observed_image(image: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _observed_container(c: dict[str, Any]) -> dict[str, Any]:
+def observed_container(c: dict[str, Any]) -> dict[str, Any]:
     """The container inspect in the vectors' form (INSPECT_MEMBERS of tools/validate.py); a null
     list or map counts as empty (section 2.1 rule 2), a null PidsLimit or Ulimits stays unset."""
     h, cfg = c["HostConfig"], c["Config"]
@@ -260,7 +288,16 @@ def _observed_container(c: dict[str, Any]) -> dict[str, Any]:
         "port_bindings": _map(h.get("PortBindings")),
         "runtime": h.get("Runtime"),
         "userns_mode": h.get("UsernsMode"),
-        "device_requests": _list(h.get("DeviceRequests")),
+        "device_requests": [
+            {
+                "driver": r.get("Driver"),
+                "count": r.get("Count"),
+                "device_ids": r.get("DeviceIDs"),
+                "capabilities": r.get("Capabilities"),
+                "options": r.get("Options"),
+            }
+            for r in _list(h.get("DeviceRequests"))
+        ],
         "volumes_from": _list(h.get("VolumesFrom")),
         "sysctls": _map(h.get("Sysctls")),
         "restart_policy": {
@@ -311,8 +348,8 @@ def verdict(mode: str, nonce: str, volume: str, run_dir: Path) -> object:
         },
         "create_labels": labels(),
         "observed": {
-            "image": _observed_image(image),
-            "container": _observed_container(created),
+            "image": observed_image(image),
+            "container": observed_container(created),
             # The bytes as docker logs returns them; a conforming image writes ASCII only.
             "stdout": (run_dir / "stdout").read_bytes().decode("utf-8"),
             "stderr": (run_dir / "stderr").read_bytes().decode("utf-8"),
@@ -325,7 +362,7 @@ def verdict(mode: str, nonce: str, volume: str, run_dir: Path) -> object:
     reference = _reference()
     schema = _json("schemas/diagnostic-result.schema.json")
     result: object = reference.diagnostic_run_verdict(
-        _protocol(), schema, _profile(), case, _ownership()["label_namespace"]
+        _protocol(), schema, run_profile("diagnostic"), case, _ownership()["label_namespace"]
     )
     return result
 

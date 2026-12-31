@@ -7,7 +7,7 @@ Writes into --out:
   release-record-<target>.json   what was published and from what (repository, tag, digest,
                                  platform, media type, download and unpacked size, source commit,
                                  git tag, workflow run, Dockerfile target, base image, contracts
-                                 and diagnostic protocol version)
+                                 version and the version of the purpose's protocol)
   allowlist-entry-<target>.json  the entry in the exact format of the contracts' bundled allowlist
                                  (schemas/image-allowlist.schema.json $defs/entry), validated
                                  against that schema with the contracts' own validator; pasted
@@ -40,6 +40,11 @@ IMAGE_MANIFEST_TYPES = (
     "application/vnd.docker.distribution.manifest.v2+json",
 )
 PLATFORM = "linux/amd64"
+# The protocol an image of the purpose implements: its registry file and the record's member.
+PROTOCOLS = {
+    "diagnostic": ("diagnostic-protocol.json", "diagnostic_protocol_version"),
+    "cuda_smoke": ("cuda-smoke-protocol.json", "cuda_smoke_protocol_version"),
+}
 _BASE = re.compile(r"FROM (\S+@sha256:[0-9a-f]{64}) AS base")
 _VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -123,9 +128,9 @@ def build(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any]]:
         "base_image": base_image(),
         "contracts_version": (CONTRACTS / "VERSION").read_text(encoding="utf-8").strip(),
     }
-    if args.purpose == "diagnostic":
-        proto = _json_file(CONTRACTS / "registry" / "diagnostic-protocol.json")
-        record["diagnostic_protocol_version"] = proto["protocol_version"]
+    if args.purpose in PROTOCOLS:
+        registry_file, member = PROTOCOLS[args.purpose]
+        record[member] = _json_file(CONTRACTS / "registry" / registry_file)["protocol_version"]
     entry = {
         "repository": args.repository,
         "digest": args.digest,

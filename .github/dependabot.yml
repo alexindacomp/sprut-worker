@@ -28,8 +28,13 @@ updates:
     groups:
       python:
         patterns: ["*"]
-    # torch and torchvision are exact +cpu pins from the PyTorch CPU index,
-    # moved by hand together (pyproject.toml, scripts/lock.sh); never from PyPI.
+    # torch and torchvision are exact +cpu pins from the PyTorch CPU index (and
+    # torch the exact +cu pin of the CUDA smoke image), moved by hand together
+    # (pyproject.toml, scripts/lock.sh); never from PyPI. The CUDA libraries move
+    # only with that torch.
     ignore:
       - dependency-name: torch
       - dependency-name: torchvision
+      - dependency-name: "nvidia-*"
+      - dependency-name: "cuda-*"
+      - dependency-name: triton

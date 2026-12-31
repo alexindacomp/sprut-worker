@@ -147,7 +147,8 @@ class NodeRegistryServiceServicer:
 
     def ListNodes(self, request, context):
         """Read-only snapshot of the records, one page at a time (safe to repeat).
-        Operator certificates only.
+        Operator certificates only. 0.11.0: the mutating operator actions are in
+        OperatorService (operator.proto).
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

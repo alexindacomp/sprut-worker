@@ -13,7 +13,7 @@ from google.protobuf.descriptor import Descriptor, EnumDescriptor, FieldDescript
 from google.protobuf.message import Message
 from google.protobuf.message_factory import GetMessageClass
 
-from sprut.v1 import registry_pb2
+from sprut.v1 import collective_pb2, operator_pb2, registry_pb2
 from tests.conformance import vectors
 
 LIMITS = "node-registry/request-limits.json"
@@ -34,9 +34,11 @@ _INTEGER_TYPES = {
 
 def _field(case: dict[str, Any]) -> tuple[Descriptor, FieldDescriptor]:
     message_name, field_name = case["field"].split(".")
-    pool = registry_pb2.DESCRIPTOR.pool
-    message = pool.FindMessageTypeByName(f"sprut.v1.{message_name}")
-    return message, message.fields_by_name[field_name]
+    for module in (registry_pb2, collective_pb2, operator_pb2):
+        message = module.DESCRIPTOR.message_types_by_name.get(message_name)
+        if message is not None:
+            return message, message.fields_by_name[field_name]
+    raise AssertionError(f"{message_name} is not a message of the protos")
 
 
 def _enum(field: FieldDescriptor) -> EnumDescriptor:
@@ -67,6 +69,12 @@ def test_limit_names_a_generated_field_of_matching_type(case: dict[str, Any]) ->
     elif kind == "enum":
         assert field.type == FieldDescriptor.TYPE_ENUM
         assert case["value"]["enum"] in _enum(field).values_by_name
+    elif kind == "enum_number":
+        assert field.type == FieldDescriptor.TYPE_ENUM
+        # A valid number is a value of the generated enum; an invalid one is none, or UNSPECIFIED.
+        number = case["value"]["enum_number"]
+        known = number in _enum(field).values_by_number
+        assert known if case["expected"] == "valid" else (not known or number == 0)
     else:
         assert kind == "items", f"unknown value kind {kind!r}"
 

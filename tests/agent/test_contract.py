@@ -9,7 +9,7 @@ import grpc
 import pytest
 
 from sprut_worker.agent import contract as c
-from tests.conformance.vectors import CONTRACTS_DIR
+from tests.conformance.vectors import CONTRACTS_DIR, parked
 
 
 def _json(relative: str) -> Any:
@@ -22,10 +22,19 @@ def registry() -> dict[str, Any]:
     return data
 
 
+@parked("the lower bound of the heartbeat interval")
+def test_the_heartbeat_interval_has_a_lower_bound(registry: dict[str, Any]) -> None:
+    minimum = registry["limits"]["heartbeat_min_interval_ms"]
+
+    assert getattr(c, "HEARTBEAT_MIN_INTERVAL_MS", None) == minimum
+
+
 def test_limits(registry: dict[str, Any]) -> None:
     limits = registry["limits"]
 
     assert {
+        # Parked (sprut-worker#15): the agent does not clamp to it yet.
+        "heartbeat_min_interval_ms": 1000,
         "heartbeat_interval_ms": c.HEARTBEAT_INTERVAL_MS,
         "lease_ms": c.LEASE_MS,
         "rpc_deadline_ms": c.RPC_DEADLINE_MS,

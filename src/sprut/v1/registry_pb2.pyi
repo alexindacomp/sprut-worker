@@ -751,8 +751,11 @@ class PollCommandsResponse(_message.Message):
     @_builtins.property
     def commands(self) -> _containers.RepeatedCompositeFieldContainer[Global___Command]:
         """Empty when nothing arrived within command_poll_hold_ms. A command is
-        delivered again on every poll until its result is reported or its
-        deadline passes; the agent deduplicates by request_id.
+        delivered again until its result is reported or its deadline passes;
+        the agent deduplicates by request_id. 0.11.0 (sprut-contracts#20 item 3,
+        docs/node-registry.md 3, Polling): at most once per
+        command_poll_hold_ms (otherwise the poll is held), one open poll per
+        node (an older held poll is answered empty).
         """
 
     def __init__(
@@ -784,12 +787,23 @@ class Command(_message.Message):
     PREPARE_ATTEMPT_FIELD_NUMBER: _builtins.int
     START_ATTEMPT_FIELD_NUMBER: _builtins.int
     ABORT_ATTEMPT_FIELD_NUMBER: _builtins.int
+    PEER_SECRET_FIELD_NUMBER: _builtins.int
     request_id: _builtins.str
     """Unique per command; a repeat never starts a second execution."""
     digest: _builtins.str
     """object_hash (docs/canonical-json.md) of the JSON form of the payload
     (docs/node-registry.md 6). The agent recomputes it from the payload before
     running; a mismatch is reported REJECTED with INTEGRITY_MISMATCH.
+    """
+    peer_secret: _builtins.bytes
+    """0.11.0 (sprut-contracts#24 item 5; docs/collectives.md 5.4): the 16-byte
+    secret of the attempt (prepare_attempt) or of the preflight round
+    (network_probe), from a CSPRNG, never all zero; empty on every other
+    command. Outside the payload, so it is never part of `digest` or of any
+    JSON form; a redelivery carries the same secret. Never logged, stored in
+    a journal, reported or put in an environment variable or command line.
+    debug_redact (review round 1, SEC-4): payload logging drops this field;
+    MACs computed with the secret may be logged, the secret never.
     """
     @_builtins.property
     def profile_task(self) -> Global___ProfileTask: ...
@@ -817,10 +831,11 @@ class Command(_message.Message):
         prepare_attempt: _collective_pb2.AttemptPlan | None = ...,
         start_attempt: _collective_pb2.StartAttempt | None = ...,
         abort_attempt: _collective_pb2.AbortAttempt | None = ...,
+        peer_secret: _builtins.bytes = ...,
     ) -> None: ...
     _HasFieldArgType: _TypeAlias = _typing.Literal["abort_attempt", b"abort_attempt", "network_probe", b"network_probe", "payload", b"payload", "prepare_attempt", b"prepare_attempt", "profile_task", b"profile_task", "start_attempt", b"start_attempt"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["abort_attempt", b"abort_attempt", "digest", b"digest", "network_probe", b"network_probe", "payload", b"payload", "prepare_attempt", b"prepare_attempt", "profile_task", b"profile_task", "request_id", b"request_id", "start_attempt", b"start_attempt"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["abort_attempt", b"abort_attempt", "digest", b"digest", "network_probe", b"network_probe", "payload", b"payload", "peer_secret", b"peer_secret", "prepare_attempt", b"prepare_attempt", "profile_task", b"profile_task", "request_id", b"request_id", "start_attempt", b"start_attempt"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
     _WhichOneofReturnType_payload: _TypeAlias = _typing.Literal["profile_task", "network_probe", "prepare_attempt", "start_attempt", "abort_attempt"]  # noqa: Y015
     _WhichOneofArgType_payload: _TypeAlias = _typing.Literal["payload", b"payload"]  # noqa: Y015
@@ -834,8 +849,10 @@ class ProfileTask(_message.Message):
     ProfileTask; S1 work items 5 and 8). The JSON form for the digest has
     kind "profile_task" and every field below by name. Integers above 2^53-1
     or an UNSPECIFIED enum make the task INVALID_ARGUMENT; it is never hashed.
-    The coordinator creates tasks internally (operator CLI or automation) in S1;
-    there is no RPC to enqueue one.
+    The coordinator creates the commands; 0.11.0 (sprut-contracts#24 item 10):
+    an operator asks for one with OperatorService.EnqueueProfile
+    (operator.proto; docs/node-registry.md 6 and 11), never through this
+    service.
     """
 
     DESCRIPTOR: _descriptor.Descriptor

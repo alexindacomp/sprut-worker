@@ -19,12 +19,13 @@ and an image whose only command is `version`.
 | `src/sprut_worker/benchmark/` | Benchmark child: `python -m sprut_worker.benchmark run` (spec on stdin, result on stdout; a CPU run uses the standard library only and never imports torch) and `probe` (devices, real single-process CPU Gloo check with torch); S1 CPU workload is a pure-Python MLP fixture, the CUDA backend and the T15 timing check need a CUDA torch (not in this CPU-only image). The fake benchmark is selected only by the agent config `test_mode.fake_benchmark` (tests) |
 | `src/sprut_worker/trainer/` | Trainer child of stage S2 (sprut-worker#7): `python -m sprut_worker.trainer run` runs one rank of a `collective_smoke` attempt (TrainerSpec on stdin, JSON-line events on stdout): TCPStore on rank 0 bound exactly to its address (`master_listen_fd`), PrefixStore per attempt, first message `trainer_hello` compared before any tensor collective, CPU Gloo on `GLOO_SOCKET_IFNAME`, status/count collective before every all_reduce, latency series, SmokeResult. Tests run three local processes through a static launcher (`tests/trainer/launcher.py`) |
 | `src/sprut_worker/diagnostic/` | Diagnostic program of the smoke test (sprut-worker#12; contracts `docs/diagnostic-protocol.md`, protocol version 1): `write <nonce>` (compute, write the token to `/sprut/state`) or `read` (read it back), the stderr marker, one result line on stdout, then wait for SIGTERM (exit 0; exit 3 after 300 s without one). Standard library only; the only worker code in the diagnostic image |
+| `src/sprut_worker/cuda_smoke/` | Program of the CUDA smoke test (stage S−1, sprut-worker#18; the same document, section 7, CUDA smoke protocol version 1): `cuda <nonce>` opens the one visible GPU, runs a float32 train step and an exact check product on it, writes the stderr marker and one result line, then waits for SIGTERM. Needs torch; the only other worker code in its image is the stop handling it shares with the diagnostic program |
 | `src/sprut/` | **Generated** from `contracts/proto` by `scripts/gen-proto.sh` (package `sprut.v1`: messages, gRPC stubs, `.pyi` type stubs; `sprut.CONTRACTS_VERSION`). Never edit by hand |
-| `contracts/` | Git submodule [`sprut-contracts`](https://github.com/alexindacomp/sprut-contracts), pinned to a release tag (v0.10.1; CI checks that the submodule commit is tag `v$(cat contracts/VERSION)`) |
+| `contracts/` | Git submodule [`sprut-contracts`](https://github.com/alexindacomp/sprut-contracts), pinned to a release tag (v0.12.0; CI checks that the submodule commit is tag `v$(cat contracts/VERSION)`) |
 | `tests/` | pytest; `tests/conformance/vectors.py` loads `contracts/test-vectors`; `tests/integration` needs a coordinator binary (`scripts/integration.sh`) |
-| `requirements/` | Hashed locks written by `scripts/lock.sh`: `runtime.txt` (image, from PyPI), `dev.txt` (toolchain, from PyPI), `pytorch-cpu.txt` (CPU-only torch and torchvision, from the PyTorch CPU index; input `pytorch-cpu.in` generated from `pyproject.toml`), `tools.txt` (uv, the resolver) |
-| `Dockerfile` | Stages `base` (the digest-pinned Python image), `deps`, `dev` (toolchain for `scripts/dev.sh`, not shipped), `hardened` (no pip, no setuid/setgid, user 65532), `diagnostic-src` and `diagnostic` (the diagnostic image, `--target diagnostic`) and `runtime` (the worker image, default target) |
-| `scripts/` | `dev.sh`, `check.sh`, `check-image.sh`, `check-diagnostic-image.sh` (+ its helper `diagnostic_check.py`), `release_record.py`, `gen-proto.sh`, `lock.sh`, `integration.sh` |
+| `requirements/` | Hashed locks written by `scripts/lock.sh`: `runtime.txt` (image, from PyPI), `dev.txt` (toolchain, from PyPI), `pytorch-cpu.txt` (CPU-only torch and torchvision, from the PyTorch CPU index; input `pytorch-cpu.in` generated from `pyproject.toml`), `pytorch-cuda.txt` and `cuda-smoke.txt` (the CUDA smoke image: the CUDA build of torch from its PyTorch index, its dependencies with the CUDA libraries from PyPI), `tools.txt` (uv, the resolver) |
+| `Dockerfile` | Stages `base` (the digest-pinned Python image), `deps`, `dev` (toolchain for `scripts/dev.sh`, not shipped), `hardened` (no pip, no setuid/setgid, user 65532), `diagnostic-src` and `diagnostic` (the diagnostic image, `--target diagnostic`), `cuda-smoke-src`, `cuda-smoke-libs` and `cuda-smoke` (the CUDA smoke image, `--target cuda-smoke`) and `runtime` (the worker image, default target) |
+| `scripts/` | `dev.sh`, `check.sh`, `check-image.sh`, `check-diagnostic-image.sh` (+ its helper `diagnostic_check.py`), `check-cuda-smoke-image.sh` and `cuda-smoke-gpu.sh` (the run on a real GPU, by hand; helper of both: `cuda_smoke_check.py`), `ci-free-disk.sh` (GitHub runners only), `release_record.py`, `gen-proto.sh`, `lock.sh`, `integration.sh` |
 | `.github/workflows/` | `ci.yml` (CI), `release.yml` (publishing, see [Releasing](#releasing)) |
 
 The generated code lives in its own top-level package `sprut` (the Protobuf
@@ -111,6 +112,12 @@ PyTorch packages out (`--no-emit-package`); they are locked alone in
 holds a CUDA package (`nvidia-*`, `cuda-*`, `triton`). Moving torch means
 editing both exact pins in `pyproject.toml` and running `lock.sh`.
 
+The CUDA smoke image alone uses a CUDA build, pinned once in `pyproject.toml`
+(`[dependency-groups] cuda-smoke`, `torch==2.14.1+cu130`) and locked apart from
+everything else: `pytorch-cuda.txt` holds torch from
+`https://download.pytorch.org/whl/cu130` (the index follows from the `+cu130` of
+the pin), `cuda-smoke.txt` its dependencies from PyPI.
+
 CI job `locks` runs `scripts/lock.sh` and fails if `requirements/` changes, so
 a dependency edited in `pyproject.toml` without re-locking is caught. It needs
 the network and also fails when an index adds a file to an already pinned
@@ -184,6 +191,74 @@ inspect, the result line and the compute value recomputed on the host, the
 stderr marker, `docker stop -t 2` → exit 0), then refused arguments (exit 2,
 nothing on stdout). It removes only the containers and the volume it created.
 
+### CUDA smoke image
+
+```sh
+docker build --target cuda-smoke --build-arg VERSION=0.0.0-dev -t sprut-worker-cuda-smoke .
+scripts/check-cuda-smoke-image.sh sprut-worker-cuda-smoke 0.0.0-dev   # the checks of CI, no GPU
+```
+
+The image of the clients' GPU check (contracts `docs/diagnostic-protocol.md`
+section 7, `registry/cuda-smoke-protocol.json`, run profile `cuda_smoke`; TC19,
+TC22). `cuda <nonce>` requires exactly one visible GPU, reports its UUID, name,
+compute capability and memory, runs one train step in float32 and the check
+product of section 7.4 on it, and then behaves as the diagnostic image: marker,
+one result line, wait for SIGTERM. A failed check is a result line with
+`status: fail` and a `detail`; the reason is on stderr after the marker.
+
+It is built like the diagnostic image (`hardened`, user `65532:65532`,
+`python3 -I` entry point, no `CMD`, `/sprut/state`, labels with the prefix
+`io.github.alexindacomp.sprut-worker.cuda-smoke.`) plus the CUDA build of torch,
+and sets no `NVIDIA_*` variable. No torchvision, no model weights. Size: about
+2.9 GB to download, 4.8 GB unpacked, nearly all of it CUDA libraries; parts of
+the wheels the program never uses (triton, headers, static libraries) are
+removed.
+
+**CUDA variant: cu130** (torch 2.14.1). It covers the GPUs the product targets
+in one image:
+
+| GPU generation | Compute capability | In the cu130 build |
+|---|---|---|
+| Turing (RTX 20, GTX 16) | 7.5 | yes |
+| Ampere (RTX 30) | 8.0, 8.6 | yes |
+| Ada (RTX 40) | 8.9 | yes, with the 8.6 kernels |
+| Hopper | 9.0 | yes |
+| Blackwell (RTX 50) | 10.0, 12.0 | yes |
+| Pascal and Volta (GTX 10) | below 7.5 | no |
+
+It needs an NVIDIA driver of branch **580 or newer**; an older driver ends in
+`cuda_device` `fail`, `cuda_unavailable`, or a refused container start. The
+alternative cu126 would run from driver 525 on, but has no kernels for Blackwell.
+To change the variant or the torch version, edit the one pin in
+`pyproject.toml`, run `scripts/lock.sh`, rebuild, and update this table and the
+lists at the top of `scripts/check-cuda-smoke-image.sh`.
+
+`scripts/check-cuda-smoke-image.sh` needs no GPU: image config and filesystem,
+the import of torch with every library resolved, the train step and the check
+product on the CPU, all under the limits of the profile, then one run with the
+exact options of the profile except `--gpus`, for which the reference verdict
+(`cuda_smoke_run_verdict` of `contracts/tools/validate.py`) must be
+`cuda_device_failed`, and refused arguments.
+
+**On a real GPU** (by hand; needs the driver, the NVIDIA Container Toolkit
+configured for Docker, `nvidia-smi` and python3; it installs nothing):
+
+```sh
+docker pull ghcr.io/alexindacomp/sprut-worker@sha256:<digest>     # or a local build
+# Linux: the first GPU of nvidia-smi, --gpus device=<UUID>
+scripts/cuda-smoke-gpu.sh ghcr.io/alexindacomp/sprut-worker@sha256:<digest>
+# Docker Engine inside WSL2 on Windows: --gpus all, only with exactly one GPU
+scripts/cuda-smoke-gpu.sh ghcr.io/alexindacomp/sprut-worker@sha256:<digest> --gpus-all
+```
+
+It runs the container exactly as a client does, prints the reference verdict
+(exit status 0 only for `pass`), the device facts and the measurements next to
+their limits: time to the result line (180 s), `memory.peak` (4 GiB),
+`pids.peak` (256), stop time (10 s), CPU time (2 CPUs) and the GPU memory. These
+numbers confirm or correct the limits of the profile in sprut-contracts.
+`memory.peak` includes the page cache of the libraries, which the kernel gives
+back under pressure; the row below it shows both parts.
+
 ## CI
 
 `.github/workflows/ci.yml`: job `checks` (the contracts submodule is on the tag
@@ -194,7 +269,10 @@ job `locks` (`scripts/lock.sh` leaves `requirements/` unchanged) and job `image`
 torch import; no pip; `/opt/sprut-worker` root-owned without group/other
 write; no setuid/setgid files; no model weight files; no file over 50 MiB
 outside its allowlist; then `docker build --target diagnostic` and
-`scripts/check-diagnostic-image.sh`). Every job has a timeout; a new push to a
+`scripts/check-diagnostic-image.sh`), and job `cuda-smoke-image` (`docker build
+--target cuda-smoke` and `scripts/check-cuda-smoke-image.sh`, after
+`scripts/ci-free-disk.sh` removed unused toolchains of the GitHub runner; no GPU
+there, so the real GPU run stays manual). Every job has a timeout; a new push to a
 pull request cancels its running CI. Actions are pinned by commit SHA; the
 workflow token is `contents: read`. The release workflow calls this workflow
 (`workflow_call`) as its gate. `.github/dependabot.yml` proposes weekly updates
@@ -205,16 +283,21 @@ Python locks (not torch/torchvision); a Python update passes CI only after
 ## Releasing
 
 A release publishes the diagnostic image
-`ghcr.io/alexindacomp/sprut-worker:<version>-diagnostic` (linux/amd64) for the
+`ghcr.io/alexindacomp/sprut-worker:<version>-diagnostic` and the CUDA smoke image
+`ghcr.io/alexindacomp/sprut-worker:<version>-cuda-smoke` (linux/amd64) for the
 allowlist of the Sprut clients. The tag is the version: the repository keeps
 no other version source (the image version is the build argument `VERSION`).
+Every release publishes both, so the diagnostic image also appears again under
+the new version, with a new digest, when only the other one changed. An earlier
+release stays valid: the allowlist moves to a new digest only when
+sprut-contracts adds it.
 
 1. On a commit of `master` that passed CI, push a tag `vMAJOR.MINOR.PATCH`
    (no leading zeros), preferably signed: `git tag -s v0.1.0 -m "sprut-worker
    0.1.0"`, `git push origin v0.1.0`.
 2. `.github/workflows/release.yml` refuses any other tag and a tag that is not
    on `master`, then runs all of CI (`ci.yml`) as its gate. For each image of
-   its target list (now only `diagnostic`) it builds with
+   its target list (`diagnostic`, `cuda-smoke`) it builds with
    `--platform linux/amd64 --provenance=false --sbom=false` (no attestation,
    so the digest is that of one image manifest, not an index), refuses before
    any push a local image that is not one image manifest, runs the image
@@ -240,8 +323,9 @@ no other version source (the image version is the build argument `VERSION`).
    the assets `release-record-<target>.json` (repository, tag, digest,
    platform, media type, download size = config + layers of the manifest,
    unpacked size = the image's files, source commit, git tag, workflow run,
-   Dockerfile target, base image reference, contracts version, diagnostic
-   protocol version), `allowlist-entry-<target>.json` and `SHA256SUMS`.
+   Dockerfile target, base image reference, contracts version, the version of
+   the diagnostic or CUDA smoke protocol), `allowlist-entry-<target>.json` and
+   `SHA256SUMS`.
 4. Once, after the first release: make the package public — GitHub →
    Packages → `sprut-worker` → Package settings → Danger Zone → Change
    visibility → Public (the `GITHUB_TOKEN` cannot change it). Clients then pull
@@ -249,7 +333,7 @@ no other version source (the image version is the build argument `VERSION`).
    `docker pull ghcr.io/alexindacomp/sprut-worker@sha256:<digest>`.
 5. A client runs the image only after its digest is in the bundled allowlist
    (`registry/image-allowlist.json`), which only a sprut-contracts release
-   fills: a pull request there pastes `allowlist-entry-diagnostic.json`, names
+   fills: a pull request there pastes `allowlist-entry-<target>.json`, names
    this release (record, workflow run, source commit) as its provenance and
    needs code-owner review (contracts `docs/images-and-ownership.md` section 2,
    `SECURITY.md`).

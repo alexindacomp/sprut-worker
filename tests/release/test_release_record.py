@@ -401,6 +401,75 @@ def test_the_base_image_of_the_record_is_pinned_by_digest(rr: ModuleType) -> Non
     assert re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", rr.base_image())
 
 
+def test_a_cuda_smoke_record_carries_the_version_of_its_protocol(
+    rr: ModuleType, validator: ModuleType, workdir: Path
+) -> None:
+    raw = _raw(_OCI)
+    out = workdir / "out"
+    argv = _record_argv(
+        _manifest_file(workdir, raw),
+        _digest(raw),
+        out,
+        target="cuda-smoke",
+        purpose="cuda_smoke",
+        tag="0.1.0-cuda-smoke",
+    )
+
+    code = rr.main(argv)
+
+    assert code == 0
+    record = json.loads((out / "release-record-cuda-smoke.json").read_text(encoding="utf-8"))
+    entry = json.loads((out / "allowlist-entry-cuda-smoke.json").read_text(encoding="utf-8"))
+    proto = json.loads(
+        (CONTRACTS_DIR / "registry" / "cuda-smoke-protocol.json").read_text(encoding="utf-8")
+    )
+    assert record["cuda_smoke_protocol_version"] == proto["protocol_version"]
+    assert "diagnostic_protocol_version" not in record
+    assert record["dockerfile_target"] == "cuda-smoke"
+    assert record["purpose"] == entry["purpose"] == "cuda_smoke"
+    assert _allowlist_errors(validator, entry) == []
+
+
+def test_the_entries_of_one_release_form_an_allowlist_the_contracts_accept(
+    rr: ModuleType, validator: ModuleType, workdir: Path
+) -> None:
+    # The rules of tools/validate.py that apply to the bundled list a contracts release would
+    # paste these entries into; the released digests themselves are pinned only there.
+    out = workdir / "out"
+    entries: list[dict[str, Any]] = []
+    for target, purpose, manifest in (
+        ("diagnostic", "diagnostic", _IMAGE),
+        ("cuda-smoke", "cuda_smoke", _OCI),
+    ):
+        raw = _raw(manifest)
+        argv = _record_argv(
+            _manifest_file(workdir, raw), _digest(raw), out, target=target, purpose=purpose
+        )
+        assert rr.main(argv) == 0
+        text = (out / f"allowlist-entry-{target}.json").read_text(encoding="utf-8")
+        entries.append(json.loads(text))
+    document = {"kind": "image_allowlist", "schema_version": 1, "entries": entries}
+    loading = validator.Report()
+    context = validator.load_repo(loading)
+    validator.check_schemas(context, loading)
+    assert loading.errors == []
+
+    def rule_errors(entries: list[dict[str, Any]]) -> list[str]:
+        context["files"]["registry/image-allowlist.json"] = {**document, "entries": entries}
+        report = validator.Report()
+        validator.check_run_profiles(context, report)
+        errors: list[str] = report.errors
+        return errors
+
+    assert validator.allowlist_digests(document, context, "0.1.0") == [
+        f"{REPOSITORY}@{entry['digest']}" for entry in entries
+    ]
+    assert validator.allowlist_digests(document, context, "0.0.9") == []
+    assert rule_errors(entries) == []
+    # The rule is alive: the same image as a worker has no defined run profile.
+    assert rule_errors([entries[0], entries[1] | {"purpose": "worker"}]) != []
+
+
 def test_a_worker_record_carries_no_diagnostic_protocol_version(
     rr: ModuleType, validator: ModuleType, workdir: Path
 ) -> None:
@@ -423,7 +492,7 @@ def test_a_worker_record_carries_no_diagnostic_protocol_version(
     assert code == 0
     record = json.loads((out / "release-record-runtime.json").read_text(encoding="utf-8"))
     entry = json.loads((out / "allowlist-entry-runtime.json").read_text(encoding="utf-8"))
-    assert "diagnostic_protocol_version" not in record
+    assert not [member for member in record if member.endswith("_protocol_version")]
     assert record["dockerfile_target"] == "runtime"
     assert record["purpose"] == entry["purpose"] == "worker"
     assert _allowlist_errors(validator, entry) == []
